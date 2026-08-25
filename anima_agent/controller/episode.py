@@ -236,9 +236,18 @@ def run(
             "system_prompt_sha": _sha256(system),
             "tools_sha": _sha256(schemas),
             "tool_count": len(tools),
+            # A run with a tool withheld is a different experiment (the popup probe
+            # withholds `say`), and `tools_sha` alone will not tell a reader which one
+            # this was without the schemas in front of them.
+            "tool_names": [s.name for s in tools],
         })
 
         runner = ToolRunner(loop, tools, log, scenario.verdict, make_report_fn(loop))
+        # Redundant while the runner is built from the same list — and deliberately so.
+        # `tools` is what the backend turns into `allowed_tools` and what the init
+        # assertion demands back; saying it once more here means the dispatch gate can
+        # never be the one part of the harness that disagrees about the subset.
+        runner.set_exposed([s.name for s in tools])
         result = backend.run_episode(
             system=system,
             goal=scenario.goal,

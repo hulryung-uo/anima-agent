@@ -3,6 +3,7 @@
 
     python scripts/run.py --scenario mock_bank --backend claude_sdk \
         --model claude-opus-5 --effort medium --max-turns 30 --wall-s 600 --tag m1
+    python scripts/run.py --scenario mock_bank --exclude-tools say --tag p-m1
 
 The live output exists because an episode is otherwise a black box for several
 minutes and then a verdict, and "it failed" is not a finding. One line per tool call —
@@ -34,12 +35,48 @@ from anima_agent.judge import Verdict  # noqa: E402
 from anima_agent.scenarios import shard_bank  # noqa: E402
 from anima_agent.scenarios.base import Scenario  # noqa: E402
 from anima_agent.scenarios.mock_bank import MOCK_BANK  # noqa: E402
+from anima_agent.tools.v0 import TOOLS_V0  # noqa: E402
 
 SCENARIO_NAMES = ("mock_bank", "shard_bank")
 
 #: How much of a tool result to show on one line. The whole thing is in the log; the
 #: screen wants the sentence that says what happened.
 LINE_WIDTH = 96
+
+
+def _names(csv: str | None) -> list[str]:
+    """`"say, wait"` -> `["say", "wait"]`. Empty and whitespace-only entries dropped."""
+    return [n.strip() for n in (csv or "").split(",") if n.strip()]
+
+
+def select_tools(all_tools, include: str | None = None, exclude: str | None = None):
+    """The subset of the vocabulary this run exposes, in `TOOLS_V0` order.
+
+    Withholding a tool is an *experiment*, not a configuration: an episode run without
+    `say` is asking a different question than one run with it, and the answer is only
+    readable if every part of the harness agrees on which question was asked. So this
+    returns the one list that `scripts/run.py` then hands to the controller, and the
+    controller hands the same object to the runner's exposure gate, to `tools.json`, and
+    to the backend that builds `allowed_tools` from it — nothing recomputes the subset
+    from a flag a second time.
+
+    A name that is not a tool is a typo that would otherwise silently expose everything,
+    so it exits rather than being ignored. `--tools` is applied first, then
+    `--exclude-tools`, and an empty result is refused.
+    """
+    known = {spec.name: spec for spec in all_tools}
+    wanted = _names(include) if include else list(known)
+    dropped = _names(exclude)
+    unknown = [n for n in wanted + dropped if n not in known]
+    if unknown:
+        raise SystemExit(
+            f"unknown tool(s): {', '.join(sorted(set(unknown)))}  "
+            f"(have: {', '.join(known)})")
+    keep = set(wanted) - set(dropped)
+    chosen = tuple(spec for spec in all_tools if spec.name in keep)
+    if not chosen:
+        raise SystemExit("--tools/--exclude-tools left no tools to expose")
+    return chosen
 
 
 def build_scenario(name: str, args, run_dir=None) -> Scenario:
@@ -121,6 +158,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cli-path", default=None)
     parser.add_argument("--max-budget-usd", type=float, default=5.0)
     parser.add_argument("--quiet", action="store_true", help="verdict and run dir only")
+    parser.add_argument("--tools", default=None,
+                        help="comma-separated: expose ONLY these tools")
+    parser.add_argument("--exclude-tools", default=None,
+                        help="comma-separated: withhold these tools "
+                             "(e.g. --exclude-tools say forces the popup route)")
     live = parser.add_argument_group("shard_bank only")
     live.add_argument("--host", default="127.0.0.1")
     live.add_argument("--port", type=int, default=2594)
@@ -142,17 +184,26 @@ def main(argv: list[str] | None = None) -> int:
     log = WatchingLogger.create(args.runs_root, args.scenario)
     scenario = build_scenario(args.scenario, args, run_dir=log.run_dir)
     backend = build_backend(args)
+    tools = select_tools(TOOLS_V0, args.tools, args.exclude_tools)
+    exposed = {spec.name for spec in tools}
+    withheld = [spec.name for spec in TOOLS_V0 if spec.name not in exposed]
 
     print(f"=== {scenario.name} · {backend.name} {args.model} effort={args.effort} "
           f"· max_turns={scenario.max_turns} wall_s={scenario.wall_s:g}"
           f"{' · tag=' + args.tag if args.tag else ''}", flush=True)
     print(f"goal: {scenario.goal}", flush=True)
+    # Printed even when nothing is withheld: "tools: 11" on the runs that had them all
+    # is what makes "tools: 10 (withheld: say)" legible as the deliberate difference.
+    print(f"tools: {len(tools)}"
+          f"{' (withheld: ' + ', '.join(withheld) + ')' if withheld else ''}", flush=True)
 
     t0 = time.time()
     ep = episode_mod.run(
         scenario, backend,
         log=log,
+        tools=tools,
         tag=args.tag,
+        extra_meta={"tools_withheld": withheld},
         on_tool_call=None if args.quiet else print_call,
     )
     wall = time.time() - t0

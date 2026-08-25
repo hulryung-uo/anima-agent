@@ -44,6 +44,19 @@ def _mcp_name(tool_name: str) -> str:
     return f"mcp__{MCP_SERVER_NAME}__{tool_name}"
 
 
+def allowed_tool_names(tools: Sequence[ToolSpec]) -> list[str]:
+    """The names the session is opened with — and the exact set the init assertion
+    demands back.
+
+    One function for both because they are one claim. A run that withholds a tool
+    (`--exclude-tools say`) is only a valid experiment if the withheld tool is absent
+    from the MCP server, from `allowed_tools` and from what the init message reports;
+    computing those from `tools` in two places is how one of them would eventually be
+    left behind and a "the model chose the popup" result would be worth nothing.
+    """
+    return [_mcp_name(s.name) for s in tools]
+
+
 def _flatten_content(content: Any) -> str:
     """Content blocks -> text. Accepts a str, a list of blocks, or {"content": [...]}."""
     if content is None:
@@ -184,7 +197,7 @@ class ClaudeSdkBackend:
             system_prompt=system,
             tools=[],
             mcp_servers={MCP_SERVER_NAME: server},
-            allowed_tools=[_mcp_name(s.name) for s in tools],
+            allowed_tools=allowed_tool_names(tools),
             permission_mode="dontAsk",
             setting_sources=[],
             strict_mcp_config=True,
@@ -275,7 +288,7 @@ class _EpisodeState:
     ) -> None:
         self.runner = runner
         self.log = log
-        self.expected_tools = {_mcp_name(s.name) for s in tools}
+        self.expected_tools = set(allowed_tool_names(tools))
         self.t0 = t0
 
         self.turn_count = 0
