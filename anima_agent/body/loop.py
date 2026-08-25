@@ -14,7 +14,29 @@ One activity at a time, by construction: `submit` refuses a second while one is 
 flight. The tool layer already serialises with its own lock, so that `RuntimeError` is
 a bug in the caller rather than a race the loop is expected to arbitrate.
 
-    tick: observe -> reflexes (Phase 1; the list is empty here) -> activity.step
+    tick: observe -> reflexes -> activity.step
+
+Phase 1 filled the reflex slot in (PHASE1-IMPL §2.4, §3). A reflex does not merely
+END the model's activity any more — it TAKES the body, runs activities of its own,
+and gives it back when its condition clears. Three consequences the rest of this
+module is shaped by:
+
+- **The in-flight tool comes back as `interrupted` immediately.** Not held, not
+  queued: the model is handed the fact and the report, and decides again. Leaving
+  the call hanging would make a reflex look, from the model's side, like a tool that
+  froze (§2.4 rule 1).
+- **A `submit` made while a reflex holds the body QUEUES.** Refusing it would cost
+  the model a turn to retry, so it waits — bounded by its own `deadline_ticks`, and
+  answered with `interrupted: {reflex} held the body for {n}s` if it runs out
+  (§2.4 rule 2). Depth one, because `ToolRunner` already serialises dispatch.
+- **Nothing can turn a reflex off from outside.** There is no such method here and
+  §4 defines no such tool (§2.4 rule 4).
+
+Events are a FAN-OUT, not a queue: `subscribe()` opens a private `Queue` and
+`publish()` copies each event into every one of them. Two consumers on one queue
+steal each other's events — the controller waiting to wake the model, and a
+`wait_for_event` tool waiting for the same damage — which is POC-IMPL §D6's journal
+delta over again (C23/C24).
 
 Activities are driven with a contract worth stating once, because every activity in
 `activities.py` is written to it:
@@ -35,11 +57,21 @@ Activities are driven with a contract worth stating once, because every activity
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
+import queue
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
-from .protocols import Activity, LoopDead, Outcome, SensedSnapshot
+from .protocols import (
+    Activity,
+    LoopDead,
+    Outcome,
+    SensedSnapshot,
+    interrupted_held_body,
+    interrupted_took_body,
+)
 from .sensed import SensedBody
 
 #: Extra seconds the tool layer should add when waiting on a Future, so a wait always
@@ -53,6 +85,61 @@ FUTURE_GRACE_S = 5.0
 #: as a hung tool. Half a millisecond is 2000 ticks a second: still instant for a
 #: test, still a yield the scheduler can act on.
 MIN_YIELD_S = 0.0005
+
+#: Depth of each subscriber's event queue (§2.2). A day is 1200 ticks and a slow
+#: consumer must leave a NUMBER behind rather than a heap: over the cap the event is
+#: dropped and `events_dropped` counts it, so the run log can say so.
+EVENT_QUEUE_MAX = 256
+
+#: How many reflex episodes `[reflexes] recent:` can quote (§6).
+REFLEX_HISTORY_MAX = 3
+
+
+@dataclass(frozen=True)
+class Event:
+    """One wake-up reason (§2.2). `kind`, the tick it happened on, and its facts.
+
+    The controller renders `[woke] {kind}: ...` from `data` and appends the situation
+    report, so a `data` key is something a sentence will be built out of — never a
+    handle to a live object, because an event may sit in a queue for many ticks and
+    whatever it pointed at would have moved on.
+    """
+
+    kind: str
+    tick: int
+    data: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ReflexEpisode:
+    """One completed reflex hold, for `[reflexes] recent:` (§6)."""
+
+    name: str
+    reason: str
+    note: str
+    took_at: int
+    released_at: int
+
+
+def _is_reflex(candidate: Any) -> bool:
+    """A `protocols.Reflex`, as opposed to the PoC's `f(sensed, activity)` callable.
+
+    Duck-typed rather than `isinstance`: `@runtime_checkable` only checks method
+    NAMES anyway, and the two forms are told apart by exactly those names.
+    """
+    return all(callable(getattr(candidate, attr, None))
+               for attr in ("check", "make_activity", "released"))
+
+
+def _doing(reflex: Any) -> str:
+    """What to put in the brackets of `held the body for 12s (bandaging)`."""
+    if reflex is None:
+        return "busy"
+    try:
+        state = dict(reflex.state)
+    except Exception:  # pragma: no cover - defensive
+        state = {}
+    return str(state.get("phase") or getattr(reflex, "name", "busy"))
 
 
 class BodyLoop(threading.Thread):
@@ -89,6 +176,30 @@ class BodyLoop(threading.Thread):
         self._observed = threading.Event()
         self._closed = False
 
+        # --- Phase 1: reflex ownership and the queue behind it (§2.4) ----------
+        #: The reflex holding the body, its firing reason, the tick it took it on,
+        #: and the activity it is running right now (`None` between activities).
+        self._reflex: Any = None
+        self._reflex_reason: str = ""
+        self._reflex_since: int = 0
+        self._reflex_activity: Activity | None = None
+        self._reflex_started = False
+        self._reflex_steps = 0
+        self._reflex_history: list[ReflexEpisode] = []
+        #: A `submit` made while a reflex holds the body: it waits here rather than
+        #: being refused, and `_waited` counts it against its own deadline.
+        self._pending: Activity | None = None
+        self._pending_future: concurrent.futures.Future | None = None
+        self._waited = 0
+
+        # --- Phase 1: the event fan-out (§2.2, C24) ----------------------------
+        self._subscribers: list[queue.Queue] = []
+        self.events_dropped = 0
+        #: One subscription opened up front so `loop.events.get()` reads as the
+        #: controller's own queue. Every other consumer opens its own with
+        #: `subscribe()`; nobody shares one, which is the whole of C24.
+        self.events: queue.Queue = self.subscribe()
+
     # --- the tool-facing API (any thread) ---------------------------------------
 
     def submit(self, activity: Activity) -> concurrent.futures.Future:
@@ -98,12 +209,21 @@ class BodyLoop(threading.Thread):
                 raise LoopDead(self.last_error or "body loop is dead")
             if self._stopping.is_set():
                 raise LoopDead("body loop is stopping")
-            if self._activity is not None:
+            busy = self._activity or self._pending
+            if busy is not None:
                 raise RuntimeError(
-                    f"activity {self._activity.name!r} is already running; "
+                    f"activity {busy.name!r} is already running; "
                     "the tool layer must serialize dispatch")
             future: concurrent.futures.Future = concurrent.futures.Future()
             future.set_running_or_notify_cancel()
+            if self._reflex is not None:
+                # §2.4 rule 2: a reflex has the body. Wait in line rather than being
+                # refused — a refusal costs the model a turn to retry, and one bandage
+                # cycle (about 12s) fits inside most tool deadlines anyway.
+                self._pending = activity
+                self._pending_future = future
+                self._waited = 0
+                return future
             self._activity = activity
             self._future = future
             self._activity_started = False
@@ -121,9 +241,90 @@ class BodyLoop(threading.Thread):
         with self._lock:
             if self._activity is not None:
                 self._cancel_reason = reason
+                return
+            pending, future = self._pending, self._pending_future
+            self._pending = self._pending_future = None
+        if future is not None and not future.done():
+            # Still in the queue behind a reflex: nothing has been started, so there
+            # is no route to cancel and no `finish` to run. Answer it here.
+            _ = pending
+            future.set_result(Outcome("interrupted", reason))
 
     def snapshot(self) -> SensedSnapshot:
-        return self.sensed.snapshot()
+        """The sensed snapshot with the reflexes' own state folded in.
+
+        The reflexes belong to the loop, not to `SensedBody`, so this is where the
+        two views join. `report_fn` is handed a snapshot and nothing else, which is
+        why `[reflexes]` has to arrive by this route (§6).
+        """
+        return dataclasses.replace(self.sensed.snapshot(),
+                                   reflexes=self.reflex_state())
+
+    # --- events: a fan-out, never a shared queue (§2.2, C24) ---------------------
+
+    def subscribe(self, maxsize: int = EVENT_QUEUE_MAX) -> queue.Queue:
+        """Open a private event queue. Every `publish` copies into all of them."""
+        q: queue.Queue = queue.Queue(maxsize=maxsize)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        """Close a subscription. A `wait_for_event` tool calls this on every exit."""
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def publish(self, kind: str, data: dict | None = None) -> Event:
+        """Fan one event out to every subscriber; count the ones that would not fit.
+
+        A full queue drops rather than blocks: the loop thread is the one publishing
+        and a consumer that has stopped reading must cost a counter, not the body.
+        """
+        event = Event(kind=kind, tick=self.ticks, data=dict(data or {}))
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                self.events_dropped += 1
+        return event
+
+    # --- what the report and the harness read off the reflexes (§6) --------------
+
+    def reflex_state(self) -> tuple:
+        """`(holding, {name: state}, recent)` as a tuple the report renders.
+
+        Read-only by construction: `Reflex.state` is a property and nothing here
+        writes to it. §1.2(b)'s lesson is that "am I healing" must have exactly one
+        home, and this is the window onto it, not a second copy.
+        """
+        with self._lock:
+            active = self._reflex
+            reason = self._reflex_reason
+            since = self._reflex_since
+            history = tuple(self._reflex_history[-REFLEX_HISTORY_MAX:])
+        states = {}
+        for reflex in self.reflexes:
+            if not _is_reflex(reflex):
+                continue
+            try:
+                states[reflex.name] = dict(reflex.state)
+            except Exception:  # a broken state property must not break the report
+                states[reflex.name] = {}
+        holding = None
+        if active is not None:
+            holding = {"name": active.name, "reason": reason, "since_tick": since,
+                       "ticks": max(0, self.ticks - since)}
+        return (holding, states, history)
+
+    @property
+    def reflex_holder(self) -> Any:
+        """The reflex that has the body, or `None`. The harness's `ready_to_fight`
+        reads a reflex's own `state` through `reflex_state()`; this is for tests."""
+        with self._lock:
+            return self._reflex
 
     def record_action(
         self, tool: str, args: dict, outcome_kind: str | None,
@@ -166,7 +367,20 @@ class BodyLoop(threading.Thread):
             self._close_body()
 
     def _tick(self) -> bool:
-        """One activity step. Returns False when the loop must exit."""
+        """One tick: reflexes first, then whatever the model has running.
+
+        The order is §2.4's, and every clause of it is load-bearing. A reflex is
+        checked even when nothing is running — the PoC's seam only ran when there was
+        an activity to end, and a warrior standing still at 26% HP would never have
+        been healed by it.
+        """
+        if not self._reflex_phase():
+            return False
+        if self._reflex is not None:
+            self._age_pending()
+            return True
+        self._promote_pending()
+
         with self._lock:
             activity = self._activity
             reason = self._cancel_reason
@@ -177,7 +391,9 @@ class BodyLoop(threading.Thread):
             self._resolve(Outcome("interrupted", reason))
             return True
         try:
-            for reflex in self.reflexes:     # Phase 1 seam; empty list in the PoC
+            for reflex in self.reflexes:     # the PoC's callable seam, still honoured
+                if _is_reflex(reflex):
+                    continue
                 out = reflex(self.sensed, activity)
                 if out is not None:
                     self._resolve(out)
@@ -196,12 +412,203 @@ class BodyLoop(threading.Thread):
             self._resolve(outcome)
         return True
 
-    def _timed_out(self, activity: Activity) -> Outcome:
+    # --- reflexes (§2.4, §3) -----------------------------------------------------
+
+    def _reflex_phase(self) -> bool:
+        """Release, preempt, fire, or step. Returns False only if the loop must exit.
+
+        Wrapped whole in a `try`, and a failure RELEASES the body rather than killing
+        the loop: a reflex that throws is a bug in code the model cannot see or route
+        around, and dying on it would end a day that was otherwise fine. The body
+        error path stays reserved for the BODY failing (§4).
+        """
+        try:
+            active = self._reflex
+            if active is not None:
+                if active.released(self.sensed):
+                    self._release_reflex("released")
+                    active = None
+                else:
+                    fired = self._scan_reflexes(above=active.priority)
+                    if fired is not None:
+                        self._release_reflex(f"preempted by {fired[0].name}")
+                        self._take_reflex(*fired)
+                        self._step_reflex(fired[0])
+                    else:
+                        self._step_reflex(active)
+                    return True
+            fired = self._scan_reflexes(above=None)
+            if fired is not None:
+                self._take_reflex(*fired)
+                # Step it on the tick it fired. "Immediately, once" is §2.4 rule 1,
+                # and a reflex that waited a tick to start would spend that tick
+                # taking whatever hit made it fire.
+                self._step_reflex(fired[0])
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            name = getattr(self._reflex, "name", "reflex")
+            self.last_error = f"{name}: {type(exc).__name__}: {exc}"
+            self._release_reflex(f"failed: {type(exc).__name__}: {exc}")
+        return True
+
+    def _scan_reflexes(self, *, above: int | None) -> tuple[Any, str] | None:
+        """The highest-priority reflex whose `check` fires, or `None`.
+
+        `above` is the priority that has to be BEATEN — equal does not preempt, so a
+        reflex that keeps re-firing cannot take the body back off one that already
+        holds it, and a pair at the same priority cannot flap (§2.4 rule 3).
+        """
+        candidates = [r for r in self.reflexes if _is_reflex(r)]
+        for reflex in sorted(candidates, key=lambda r: -r.priority):
+            if above is not None and reflex.priority <= above:
+                break
+            reason = reflex.check(self.sensed)
+            if reason:
+                return reflex, reason
+        return None
+
+    def _take_reflex(self, reflex: Any, reason: str) -> None:
+        """Hand the body over — and end the model's activity as `interrupted` (rule 1)."""
+        with self._lock:
+            self._reflex = reflex
+            self._reflex_reason = reason
+            self._reflex_since = self.ticks
+            self._reflex_activity = None
+            self._reflex_started = False
+            self._waited = 0
+        if self._activity is not None:
+            self._resolve(Outcome("interrupted",
+                                  interrupted_took_body(reflex.name, reason)))
+        self.sensed.actor = reflex.name
+        self.publish("reflex_taken", {"reflex": reflex.name, "reason": reason})
+
+    def _release_reflex(self, note: str) -> None:
+        """Give the body back, remember the episode, and say so on the wire.
+
+        The event is not politeness: HP jumped from 39 to 118 and the character moved
+        three tiles, and a model that is not told will narrate progress it did not
+        make (§3.3, PLAN §3.1-3).
+        """
+        with self._lock:
+            reflex = self._reflex
+            reason, since = self._reflex_reason, self._reflex_since
+            activity = self._reflex_activity
+            self._reflex = None
+            self._reflex_reason = ""
+            self._reflex_activity = None
+            self._reflex_started = False
+        if reflex is None:
+            return
+        self._finish_activity(activity)
+        self.sensed.actor = None
+        detail = self._reflex_note(reflex, note)
+        self._reflex_history.append(ReflexEpisode(
+            name=reflex.name, reason=reason, note=detail,
+            took_at=since, released_at=self.ticks))
+        del self._reflex_history[:-REFLEX_HISTORY_MAX]
+        self.publish("reflex_released", {
+            "reflex": reflex.name, "reason": reason, "note": detail,
+            "held_ticks": max(0, self.ticks - since)})
+
+    @staticmethod
+    def _reflex_note(reflex: Any, fallback: str) -> str:
+        """What the reflex says it accomplished, if it says anything."""
+        note = getattr(reflex, "release_note", None)
+        if callable(note):
+            try:
+                said = note()
+            except Exception:  # pragma: no cover - a broken note is not a failure
+                said = None
+            if said:
+                return str(said)
+        return fallback
+
+    def _step_reflex(self, reflex: Any) -> None:
+        """Drive the reflex's own activity, asking for a new one when it finishes.
+
+        Same `start`-then-`step`-on-one-observation contract every tool activity is
+        written to, so the activities in `activities.py` can be reused verbatim.
+        """
+        activity = self._reflex_activity
+        if activity is None:
+            activity = reflex.make_activity(self.sensed)
+            with self._lock:
+                self._reflex_activity = activity
+                self._reflex_started = False
+                self._reflex_steps = 0
+        if not self._reflex_started:
+            self._reflex_started = True
+            activity.start(self.sensed)
+        self._reflex_steps += 1
+        outcome = activity.step(self.sensed)
+        if outcome is None and self._reflex_steps >= activity.deadline_ticks:
+            # The same deadline every tool activity is held to. A reflex stage
+            # machine that stops making progress must hand the body back, not own
+            # the rest of the day.
+            outcome = self._timed_out(activity, self._reflex_steps)
+        if outcome is None:
+            return
+        self._finish_activity(activity)
+        with self._lock:
+            self._reflex_activity = None
+            self._reflex_started = False
+        done = getattr(reflex, "on_activity_done", None)
+        if callable(done):
+            done(outcome, self.sensed)
+
+    def _finish_activity(self, activity: Activity | None) -> None:
+        """`finish` on every termination path, exactly as `_resolve` does it (§4).
+
+        A reflex's activity walks and lifts like any other, so a route left running or
+        an item left on the cursor is the same defect here as it is there — and a
+        cleanup that throws must not swallow the release.
+        """
+        if activity is None:
+            return
+        finish = getattr(activity, "finish", None)
+        if not callable(finish):
+            return
+        try:
+            finish(self.sensed)
+        except Exception as exc:  # noqa: BLE001 - a failed cleanup is not a failed release
+            self.last_error = f"{activity.name}.finish: {type(exc).__name__}: {exc}"
+
+    # --- the queue behind a reflex (§2.4 rule 2) ---------------------------------
+
+    def _age_pending(self) -> None:
+        """Charge a queued activity one tick, and answer it if its budget runs out."""
+        with self._lock:
+            activity, future = self._pending, self._pending_future
+            if activity is None:
+                return
+            self._waited += 1
+            if self._waited <= max(1, activity.deadline_ticks):
+                return
+            waited, self._waited = self._waited, 0
+            self._pending = self._pending_future = None
+            reflex = self._reflex
+        if future is not None and not future.done():
+            seconds = waited * max(self.tick_s, 0.0) or float(waited)
+            future.set_result(Outcome("interrupted", interrupted_held_body(
+                getattr(reflex, "name", "a reflex"), seconds, _doing(reflex))))
+
+    def _promote_pending(self) -> None:
+        """The reflex let go: start the tool that was waiting behind it."""
+        with self._lock:
+            if self._pending is None or self._activity is not None:
+                return
+            self._activity, self._pending = self._pending, None
+            self._future, self._pending_future = self._pending_future, None
+            self._activity_started = False
+            self._steps = 0
+            self._waited = 0
+            self._cancel_reason = None
+
+    def _timed_out(self, activity: Activity, steps: int | None = None) -> Outcome:
         """An activity that knows how far it got says so; otherwise a bare timeout."""
         on_timeout = getattr(activity, "on_timeout", None)
         if callable(on_timeout):
             return on_timeout(self.sensed)
-        seconds = self._steps * self.tick_s
+        seconds = (self._steps if steps is None else steps) * self.tick_s
         return Outcome("timeout", f"{activity.name} gave up after {seconds:.0f}s")
 
     def _resolve(self, outcome: Outcome) -> None:
@@ -234,12 +641,19 @@ class BodyLoop(threading.Thread):
         self._resolve(Outcome("body_error", detail))
 
     def _drain_pending(self) -> None:
-        """Nobody is left to step the activity; unblock whoever is waiting on it."""
+        """Nobody is left to step the activity; unblock whoever is waiting on it.
+
+        Both slots: the one running and the one queued behind a reflex. A future that
+        is never resolved is a tool call that never returns, and the reason for it is
+        lost with the thread that would have explained it.
+        """
         with self._lock:
-            future = self._future
+            futures = [self._future, self._pending_future]
             self._activity = self._future = None
-        if future is not None and not future.done():
-            future.set_result(Outcome("interrupted", "body loop stopped"))
+            self._pending = self._pending_future = None
+        for future in futures:
+            if future is not None and not future.done():
+                future.set_result(Outcome("interrupted", "body loop stopped"))
 
     def _pace(self, started_at: float) -> None:
         """Keep the tick at `tick_s`, counting whatever `observe()` already spent.

@@ -30,7 +30,12 @@ from collections import deque
 from typing import Any
 
 from ..anima2 import obsview
-from ..anima2.contract import Click, Observation, Walk, WalkTo
+from ..anima2.constants import (
+    BACKPACK_LAYER,
+    BANKBOX_LAYER,
+    CORPSE_GRAPHIC,
+)
+from ..anima2.contract import Attack, Click, Observation, Walk, WalkTo
 from ..anima2.geometry import chebyshev
 from .protocols import ActionRecord, BankState, HeldItem, PopupState, SensedSnapshot
 
@@ -53,6 +58,18 @@ NAME_FORGET_AFTER = 3
 #: How far back `pos_history` remembers. Only the last few entries are ever read (stall
 #: detection, "have you moved since"), but a bounded deque costs nothing.
 POS_HISTORY_MAX = 200
+
+#: How many observations of HP the `[you]` line's `(-24 over 10s)` is drawn from
+#: (PHASE1-IMPL §6). Twenty-five ticks is ten seconds at the shard's 400ms pump,
+#: which is roughly one creature swing cycle plus the model's own round trip — long
+#: enough to show a burst, short enough that it is still "just now".
+HP_HISTORY_MAX = 25
+
+#: How many 0x0B damage events are kept. The wire caps its own ring
+#: (`anima_core::world::MAX_RECENT_DAMAGE`) and resends the WHOLE thing every poll,
+#: so this side accumulates by `seq` and keeps a little more than one poll's worth —
+#: enough for `[threats]` to say "hit you for 15, 12, 9 in the last 10s".
+DAMAGE_HISTORY_MAX = 64
 
 #: `Containers.cs:46-51`. The ONLY evidence that a bank box is open rather than merely
 #: visible — matched on the text prefix, whoever the server addressed it to (§D4).
@@ -116,6 +133,68 @@ class SensedBody:
         self._held_baseline: dict[int | None, int] = {}
         self._popup_pos: tuple[int, int] | None = None
 
+        # --- Phase 1 (PHASE1-IMPL §3, §6) -------------------------------------
+        #
+        # Everything below answers a question one observation cannot: "how fast am I
+        # losing HP", "who has hit me lately", "which corpse is MINE", "did the
+        # bridge restart". The reflexes read all four and the report renders them;
+        # neither computes any of it, which is the point of the class.
+
+        #: Observations taken. The reflexes' budgets are counted in these, and so is
+        #: `still_since` below — a body's own tick is not observable from here.
+        self.observes = 0
+        #: `body.connected` and `body.restart_count` as of the last observe. A
+        #: `MockBody` is always connected and has no restart counter; a
+        #: `ResilientIpcBody` has both, and `ReconnectReflex` watches them (§3.2).
+        self.connected = True
+        self.restart_count = 0
+        #: `(observes, hits, hits_max)`, one per observation — §6's `[you]` delta.
+        self._hp_history: deque[tuple[int, int, int]] = deque(maxlen=HP_HISTORY_MAX)
+        #: Accumulated 0x0B events as `(observes, seq, serial, amount)`, deduped on
+        #: `seq`. `serial` is who was HURT (`contract.DamageEvent`), not who swung.
+        self._damage: deque[tuple[int, int, int, int]] = deque(maxlen=DAMAGE_HISTORY_MAX)
+        #: Highest `seq` folded in. Reset on a reconnect: the bridge restarts its own
+        #: counter, so a stale cursor would swallow every event of the new process.
+        self._damage_seq = 0
+        #: Serials we have sent an `Attack` at, ever. A corpse whose `corpse_of.killed`
+        #: is in here is one we may claim (§6 `[corpses]`); WHETHER to loot it is the
+        #: model's call. Never pruned — "I killed that" does not expire.
+        self.attacked: set[int] = set()
+        #: Corpses already reported through `kills`, so a link is counted once.
+        self._claimed: set[int] = set()
+        self.kills = 0
+        #: Deaths counted from OBSERVATION (§5's `DeathWatcher` rule: never from the
+        #: model's own account of itself).
+        self.deaths = 0
+        #: What `own_corpse_candidates` needs and death erases. Two layers on
+        #: purpose: `_alive_*` is refreshed on every LIVING observation, and the
+        #: `death_last_*` copy is taken once, on the edge into death, and then left
+        #: alone. A single rolling copy would be overwritten by the first living
+        #: observation AFTER the resurrection — the character is standing at the
+        #: healer by then, and the corpse is twelve tiles behind it.
+        self.death_last_alive_pos: tuple[int, int, int] | None = None
+        self.death_last_alive_body = 0
+        self.death_last_equipped: set[int] = set()
+        self.death_last_pack_owned: set[int] = set()
+        self._alive_pos: tuple[int, int, int] | None = None
+        self._alive_body = 0
+        self._alive_equipped: set[int] = set()
+        self._alive_pack_owned: set[int] = set()
+        #: Observation index of the last death and of coming back, for `[day]`.
+        self.died_at: int | None = None
+        self.alive_at: int | None = None
+        self._was_dead = False
+        #: First observation the current tile was seen on, and the last one on which
+        #: anything issued a `Walk`/`WalkTo`. `StuckReflex` is the pair of them: a
+        #: walk was ordered and the tile has not changed since (§3.2).
+        self.still_since = 0
+        self.last_walk_at: int | None = None
+        #: Who is driving the body right now — `None` for the model's own tools, the
+        #: reflex's own phrase while a reflex holds it. `act` writes it into
+        #: `bank.closed_reason` so the report cannot tell the model "you walked" about
+        #: a step the model did not take (C28).
+        self.actor: str | None = None
+
     # --- the two body paths (loop thread only) ---------------------------------
 
     def observe(self) -> Observation:
@@ -131,18 +210,29 @@ class SensedBody:
             self._ingest(obs)
         return obs
 
-    def act(self, action: Any) -> None:
+    def act(self, action: Any, *, by: str | None = None) -> None:
         """The only `act`. A `Walk` or `WalkTo` closes the bank box on the way out.
 
         Marked here rather than after the fact because ServUO closes the box inside
         `Mobile.Move` — before the step is accepted or refused — so the trigger is
         *sending* the walk, not arriving anywhere (§D4).
+
+        `by` (defaulting to `self.actor`, which the loop sets while a reflex holds the
+        body) names WHO walked, so `closed_reason` reads `walked (survive fled)` and
+        the report does not tell the model it closed a box it never touched — C28. An
+        `Attack` is remembered too: corpse ownership is "I hit it and it died", and
+        the half of that only this side can see is the hitting.
         """
+        actor = self.actor if by is None else by
         if isinstance(action, (Walk, WalkTo)):
             with self._lock:
                 # Past tense on purpose: the report renders this as
                 # "visible but CLOSED since you {closed_reason}" (§6).
-                self.bank.closed_reason = "walked"
+                self.bank.closed_reason = "walked" if actor is None else f"walked ({actor})"
+                self.last_walk_at = self.observes
+        elif isinstance(action, Attack):
+            with self._lock:
+                self.attacked.add(action.serial)
         self.body.act(action)
 
     def cancel_route(self) -> None:
@@ -211,6 +301,10 @@ class SensedBody:
                 pos_history=tuple(self._pos_history),
                 player_serial=self.player_serial,
                 popup=copy.copy(self.popup) if self.popup is not None else None,
+                hp_history=tuple(self._hp_history),
+                damage=tuple(self._damage),
+                attacked=frozenset(self.attacked),
+                reflexes=(),
             )
 
     def journal_all(self) -> tuple[tuple[int, Any], ...]:
@@ -270,15 +364,23 @@ class SensedBody:
     def _ingest(self, obs: Observation) -> None:
         self.obs = obs
         self.player_serial = obs.player.serial
+        self.observes += 1
         pos = (obs.player.pos.x, obs.player.pos.y)
         moved = bool(self._pos_history) and self._pos_history[-1] != pos
         self._pos_history.append(pos)
+        if moved or len(self._pos_history) == 1:
+            self.still_since = self.observes
 
         self._ingest_journal(obs)
         self._ingest_names(obs)
         self._ingest_held(obs)
         self._ingest_bank(obs)
         self._ingest_popup(obs, moved)
+        self._ingest_link(obs)
+        self._ingest_vitals(obs)
+        self._ingest_damage(obs)
+        self._ingest_death(obs)
+        self._ingest_kills(obs)
 
     def _ingest_journal(self, obs: Observation) -> None:
         for entry in obs.new_journal or ():
@@ -407,6 +509,166 @@ class SensedBody:
             # a menu fetched somewhere else describes a range check that no longer
             # holds. Saying so beats letting a click fail silently (§D16).
             self.popup.stale = True
+
+
+    # --- Phase 1 ingestion (PHASE1-IMPL §3, §6) --------------------------------
+
+    def _ingest_link(self, obs: Observation) -> None:
+        """Whether the bridge is up, and how many times it has been replaced.
+
+        Read off the BODY rather than the observation because an observation cannot
+        say it: a `ResilientIpcBody` that has just respawned its subprocess hands back
+        a perfectly well-formed snapshot of a world it has only just re-entered
+        (`ipc_body.py:640,790`). `ReconnectReflex` is the only reader (§3.2).
+        """
+        self.connected = bool(getattr(self.body, "connected", True))
+        self.restart_count = int(getattr(self.body, "restart_count", 0) or 0)
+
+    def _ingest_vitals(self, obs: Observation) -> None:
+        self._hp_history.append((self.observes, obs.player.hits, obs.player.hits_max))
+
+    def _ingest_damage(self, obs: Observation) -> None:
+        """Fold the 0x0B ring in, deduped on `seq`.
+
+        The wire sends the WHOLE capped buffer every poll rather than a delta
+        (`contract.DamageEvent`), so without the cursor every observation would
+        re-report the same three hits and `[threats]` would read "hit you for 15, 15,
+        15, 12, 12, 12". The cursor is monotonic within one bridge process and starts
+        over when the process does, which is why `reset_damage_cursor` exists.
+        """
+        for event in obs.recent_damage or ():
+            if event.seq <= self._damage_seq:
+                continue
+            self._damage_seq = event.seq
+            self._damage.append((self.observes, event.seq, event.serial, event.amount))
+
+    def _ingest_death(self, obs: Observation) -> None:
+        """Count deaths off the observation, and keep what a corpse is identified by.
+
+        The four `death_last_*` fields are refreshed on every LIVING observation and
+        left frozen the moment we die, because that is the only moment they can be
+        read: a ghost's observation shows no worn items and no pack (§3.2). anima2
+        kept them on `ctx.memory`; here they belong to the thing that watches.
+        """
+        player = obs.player
+        dead = bool(player.dead or (player.hits_max > 0 and player.hits <= 0))
+        if not dead:
+            self._alive_pos = (player.pos.x, player.pos.y, player.pos.z)
+            self._alive_body = player.body
+            self._alive_equipped = {
+                i.serial for i in obs.items
+                if i.container == player.serial
+                and i.layer not in (BACKPACK_LAYER, BANKBOX_LAYER)
+            }
+            pack = obsview.pack_serial(obs)
+            self._alive_pack_owned = (
+                {i.serial for i in obs.items if i.container == pack}
+                if pack is not None else set())
+        if dead and not self._was_dead:
+            self.deaths += 1
+            self.died_at = self.observes
+            # Frozen here and not touched again until the next death.
+            self.death_last_alive_pos = self._alive_pos
+            self.death_last_alive_body = self._alive_body
+            self.death_last_equipped = set(self._alive_equipped)
+            self.death_last_pack_owned = set(self._alive_pack_owned)
+        elif self._was_dead and not dead:
+            self.alive_at = self.observes
+        self._was_dead = dead
+
+    def _ingest_kills(self, obs: Observation) -> None:
+        """A kill is a `corpse_of` link naming something we sent an `Attack` at.
+
+        Counted here and not in the report because a link is only visible while the
+        corpse is: it decays, and a day's kill count must survive that. Nothing about
+        this decides whether to LOOT the corpse — the report shows the ownership and
+        the model chooses (§1.1's hunt row).
+        """
+        for link in obs.corpse_of or ():
+            if link.corpse in self._claimed or link.killed not in self.attacked:
+                continue
+            self._claimed.add(link.corpse)
+            self.kills += 1
+
+    # --- Phase 1 readers and resets --------------------------------------------
+
+    @property
+    def seq(self) -> int:
+        """The newest journal sequence number — the cursor a reflex reads FROM.
+
+        A reflex watching for a bandage's result line cannot use `advance_cursor`:
+        that one belongs to the model and moving it would swallow lines the report
+        owes it (§5). It takes this instead and calls `journal_since` with it.
+        """
+        with self._lock:
+            return self._seq
+
+    def hp_fraction(self) -> float | None:
+        """`hits / hits_max`, or `None` when the observation cannot say.
+
+        One implementation, so that the reflex that acts on it and the report that
+        renders it cannot disagree about what "40%" means (§1.2(b)).
+        """
+        obs = self.obs
+        if obs is None or obs.player.hits_max <= 0:
+            return None
+        return obs.player.hits / obs.player.hits_max
+
+    def hp_delta(self, over: int = HP_HISTORY_MAX) -> tuple[int, int] | None:
+        """`(delta, observations)` — how much HP moved across the ring, and over how
+        many observations. `None` until there are two samples to compare."""
+        with self._lock:
+            history = list(self._hp_history)[-max(2, over):]
+        if len(history) < 2:
+            return None
+        return history[-1][1] - history[0][1], history[-1][0] - history[0][0]
+
+    def damage_since(self, observes_ago: int) -> tuple[tuple[int, int, int, int], ...]:
+        """Damage events from the last `observes_ago` observations, oldest first."""
+        floor = self.observes - observes_ago
+        with self._lock:
+            return tuple(e for e in self._damage if e[0] > floor)
+
+    def corpse_is_mine(self, corpse_serial: int) -> bool:
+        """Did something we attacked die into this corpse? Display only (§6)."""
+        obs = self.obs
+        if obs is None:
+            return False
+        return any(link.corpse == corpse_serial and link.killed in self.attacked
+                   for link in obs.corpse_of or ())
+
+    def own_corpses(self) -> list[Any]:
+        """Corpses in view that we killed, nearest first. The report's `[corpses]`."""
+        obs = self.obs
+        if obs is None:
+            return []
+        return [i for i in obs.items
+                if i.graphic == CORPSE_GRAPHIC and self.corpse_is_mine(i.serial)]
+
+    def reset_damage_cursor(self) -> None:
+        """Start the 0x0B `seq` cursor over. Only a reconnect may call this (§3.2)."""
+        with self._lock:
+            self._damage_seq = 0
+
+    def invalidate_after_reconnect(self, reason: str = "reconnected") -> None:
+        """Forget everything the RECONNECT invalidated, and nothing else (§3.2).
+
+        The server emptied our cursor and shut our bank box while we were away, and
+        the bridge's damage `seq` started over. Names are kept on purpose — who a
+        mobile is, is a fact about the world and not about the connection — and so is
+        `attacked`, because "I killed that" outlives a socket.
+
+        Without this the model calls `drop_into` with an empty cursor and reads an
+        `[in hand]` line describing an item the server dropped at its feet (C15).
+        """
+        with self._lock:
+            self.held = None
+            self._held_baseline = {}
+            self.popup = None
+            self._popup_pos = None
+            self.bank.opened_turn = None
+            self.bank.closed_reason = reason
+            self._damage_seq = 0
 
 
 def bank_is_open(bank: BankState) -> bool:

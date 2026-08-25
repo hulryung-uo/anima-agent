@@ -116,6 +116,20 @@ class SensedSnapshot:
     pos_history: tuple = ()
     player_serial: int | None = None
     popup: PopupState | None = None
+    # --- Phase 1 (PHASE1-IMPL §3, §6) -----------------------------------------
+    #: `(observes, hits, hits_max)` per observation, newest last — what `[you]`
+    #: renders `(-24 over 10s)` from.
+    hp_history: tuple = ()
+    #: Accumulated 0x0B events as `(observes, seq, serial, amount)`, deduped on
+    #: `seq`. `serial` is who was HURT, never who swung (`contract.DamageEvent`).
+    damage: tuple = ()
+    #: Every serial we have ever sent an `Attack` at — the half of "that corpse is
+    #: mine" that no observation carries.
+    attacked: frozenset = frozenset()
+    #: `{name: Reflex.state}` plus `"holding"`, filled by `BodyLoop.snapshot()`
+    #: (the reflexes belong to the loop, not to `SensedBody`). Empty when a
+    #: snapshot is taken straight off a `SensedBody`.
+    reflexes: tuple = ()
 
 
 class LoopDead(RuntimeError):
@@ -144,3 +158,85 @@ class LoopLike(Protocol):
     def stop(self, timeout: float) -> None:
         """Cancel, stop the thread, close the body."""
         ...
+
+
+# =================================================================================
+# Phase 1 — reflexes (PHASE1-IMPL §2.4, §3)
+# =================================================================================
+#
+# The PoC's reflex seam was `reflex(sensed, activity) -> Outcome | None`: it could
+# END an activity and nothing else. Phase 1 needs a reflex that ACTS — bandages,
+# flees, answers a resurrection gump — so the seam grows into the protocol below.
+# `BodyLoop` still accepts the old callable form; `tests/test_loop.py` pins it.
+#
+# Everything here is a TYPE. The five reflexes and their thresholds live in
+# `body/reflexes.py`, which is the module that acts on them — a threshold with two
+# homes is the defect PHASE1-IMPL §1.2(b) traces a class of anima2 deaths to.
+
+
+@runtime_checkable
+class Reflex(Protocol):
+    """Code that takes the body away from the model when reacting late is fatal.
+
+    Five clauses, driven by `BodyLoop` one observation at a time:
+
+    - `check(sensed)` returns `None` to stay quiet, or the REASON it is firing. The
+      reason is a fact about the world in the model's own vocabulary ("hp 39/150, 3
+      hostiles within 6"), because it becomes the text of the `interrupted` result
+      the in-flight tool comes back as (§3.3). It is never an instruction.
+    - `make_activity(sensed)` builds the work. The loop drives it exactly as it
+      drives a tool's activity — same `start`/`step`/`finish` contract — and when
+      one finishes while `released` is still false, the loop asks for another. That
+      is how `SurviveReflex` applies a second bandage without a loop of its own.
+    - `released(sensed)` is checked FIRST every tick, before the activity is
+      stepped, so a reflex whose condition has cleared gives the body back on the
+      observation that cleared it rather than one activity later.
+    - `state` is what the report's `[reflexes]` line and the B1 harness read
+      (§1.2(b): "am I healing" is a state, not a calculation). Read-only.
+    - `priority`: higher takes the body from lower. Equal priorities do not
+      preempt each other — first to fire keeps it, which is what stops flapping.
+    """
+
+    name: str
+    priority: int
+
+    def check(self, sensed: Any) -> str | None:
+        """`None` = quiet. A string = fire, and this is why, in facts."""
+        ...
+
+    def make_activity(self, sensed: Any) -> Activity:
+        """The next unit of work. Called again if one finishes before release."""
+        ...
+
+    def released(self, sensed: Any) -> bool:
+        """Give the body back?  Checked before every step."""
+        ...
+
+    @property
+    def state(self) -> dict:
+        """What `[reflexes]` and `ready_to_fight` read. Never written from outside."""
+        ...
+
+
+#: How an interrupted tool result reads when a reflex TOOK the body mid-tool
+#: (§3.3, path 1). Formatted with `reflex=` and `reason=`; the reason is whatever
+#: `Reflex.check` returned. `Outcome.text` leads with its own kind here because
+#: every §7 result line does and `_recording` strips the duplicate for the report.
+INTERRUPTED_TOOK_BODY = "interrupted: {reflex} took the body — {reason}"
+
+#: How a tool that waited in the queue and ran out of its own deadline reads
+#: (§2.4 rule 2). A submit made while a reflex holds the body is NOT refused — it
+#: queues, because a refusal costs the model a turn to retry — and this is what it
+#: gets if the reflex outlasts it.
+INTERRUPTED_HELD_BODY = "interrupted: {reflex} held the body for {seconds}s ({doing})"
+
+
+def interrupted_took_body(reflex: str, reason: str) -> str:
+    """`interrupted: survive took the body — hp 39/150, 3 hostiles within 6`."""
+    return INTERRUPTED_TOOK_BODY.format(reflex=reflex, reason=reason)
+
+
+def interrupted_held_body(reflex: str, seconds: float, doing: str) -> str:
+    """`interrupted: recover_death held the body for 41s (looting my corpse)`."""
+    return INTERRUPTED_HELD_BODY.format(
+        reflex=reflex, seconds=f"{seconds:.0f}", doing=doing)
