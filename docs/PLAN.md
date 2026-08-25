@@ -218,6 +218,12 @@ v1의 실패(4/21 셀에서 정체, 손으로 쓴 프리미티브가 구출)와 
 - 레포 스캐폴드(uv, `anthropic` 1.x + OpenAI 호환 클라이언트, ruff, pytest) ; LLM 프로바이더 추상화(§13.4) ; 로컬 서빙 스택 설치 + 모델 bake-off(§13.5) ; `contract/ipc/mock` 복사 ; 전체 관측 어댑터(terrain 포함) ; Situation Report v0 ; 도구 6개(`walk_to, use, open_container, bank_deposit, say, wait`) ; L2 툴러너 루프 1개 ; 프롬프트/응답 JSONL 기록.
 - **합격**: MockBody에서 LLM이 은행까지 걸어가 입금 ; 샤드에서 동일(스테이징은 GmControl로). 직업 규칙 0줄. **강한 모델(Claude 구독)과 로컬 후보 양쪽으로 실행** — 전자는 하네스 검증, 후자는 능력 격차 측정.
 - **반증**: 20턴/$5 안에 못 하면 관측 설계 재검토(먼저 지형/장소 이름 부족을 의심).
+- **상태 2026-08-25 — 합격.** M(mock) 3/3, S(샤드) 2/2, 전부 6턴·$0.05–0.11 로 입금 PASS ;
+  사망 0, 브릿지 재시작 0, `permission_denials` 0, 다섯 에피소드 전부 "model" 분류. 반증선
+  (20턴/$5)에 크게 못 미쳤으므로 관측 설계 재검토는 불필요. 도구는 6개가 아니라 11개로
+  확정됐고(`tools/v0.py`), 규칙은 0줄이다. 남은 빈 구멍 하나: 모델이 매번 `say` 지름길을
+  택해 팝업 경로에 모델 커버리지가 없다 — Phase 1 에서 측정하려면 `say` 를 빼고 돌려야
+  한다. 상세는 `docs/RUNS.md`.
 
 ### Phase 1 — 살아남고 벌기 (2–3주)
 - L0 리플렉스 이식(Survive/RecoverDeath/reconnect/stuck) ; 도구 확장(`attack, loot, vendor_buy/sell, target, equip`) ; watcher(progress/loop/budget) ; MockBody 전투/사망 최소 목 ; **B1 전사 하루** 실행.
