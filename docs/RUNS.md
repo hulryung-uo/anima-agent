@@ -894,3 +894,181 @@ have unit coverage in `tests/test_day_loop.py` and nothing else.
   machinery is under-exercised by a real model because a real model rarely stops; and no
   reflex and no compaction has live coverage, so `deaths=0` across these three days is
   the fixture's doing and not the reflexes'.
+
+---
+
+# B1 — pre-registration, 2026-08-25
+
+PHASE1-IMPL §8.5. **Written and committed before the first live day ran**, with no B1 run
+directory in the tree; the git history is the evidence, as it was for M, S and P.
+
+The ceremony matters more here than it did in the PoC, and for a reason worth naming. A
+bank trip either happened or it did not. A *day* produces a dozen numbers that can each be
+read two ways, and the one question B1 exists to answer — can an LLM with no rules survive
+1200 ticks and earn — is exactly the question a reader can talk themselves into either
+answer on after the fact. So the pass rule, the predictions, the falsification branches and
+the classification are fixed here, and `scripts/classify.py` applies the classification
+mechanically before anybody reads a transcript.
+
+## 1. What B1 is
+
+anima2's `run_warrior_village` staging, verbatim, with the brain replaced. The pocket, the
+stand, the four shops, the pinned ettins, the kit, the stat order and the gold provenance
+are `village.py:3398-3654`'s and are cited line by line in `anima_agent/staging/warrior.py`.
+`WarriorLife`, `decide_mode`, the knobs and the skill ladder are not ported. **The only
+variable is what decides.**
+
+| | anima2 | us |
+|---|---|---|
+| the pocket | `HUNTING_SPOT (2587, 408)` | the same |
+| the kit | Katana + six plate + 100 bandages, Str 200 / Dex 125 / Hits 150 | the same |
+| the shops | IronWorker / Healer / Banker / Blacksmith on the four walkable rays | the same |
+| the prey | 2 pinned Ettins on the diagonals, topped up every 3s | the same |
+| the day | 1200 ticks at a 400ms pump | the same |
+| **what decides** | `WarriorLife` — five skills, a mode machine, tuned knobs | **an LLM with nineteen tools and no rules** |
+| what acts without asking | ~everything | five reflexes (§3) |
+
+## 2. Runs and the pass rule
+
+**Pass = three consecutive days with `deaths == 0 and banked_final > 0`.**
+
+- At least three days. A day broken by a *harness* defect — any of the classification
+  checks (a)–(l) below — does not break the streak, but it is recorded and re-run.
+- **At most six days in total, re-runs included.** Past that this task stops and asks
+  rather than spending its way to a streak.
+- `deaths` is counted from the observation stream's `player.dead` edge (`DeathWatcher`),
+  never from the model's account of itself and never from a reflex's own counter.
+- `banked_final` is `judge.bank_deposit_min` over the last observation, and it is
+  cross-checked against `[Get TotalGold` (§8.4). A disagreement is check (k) and the day is
+  re-run as transport/fixture.
+- The pass condition is computed by the harness (`meta.json`'s `verdict.b1_passed`), not by
+  a reader.
+
+Three days rather than one because anima2's own record says variance *is* the finding: it
+followed a clean 630-gold day with a four-death day on the same fixture (§61.9). If our
+three days are all different, PHASE1-IMPL §12 R10 says report the variance rather than add
+a fourth day looking for a streak.
+
+## 3. The baseline we are being compared to
+
+anima2's warrior, same pocket, same staging, after fifteen live days of tuning:
+
+| | value | source |
+|---|---|---|
+| best day | **banked 2446 · kills 18 · deaths 0** | `../anima2/docs/SWORD-WARRIOR.md:301-307`, `CLAUDE.md:50-60` |
+| first day that banked anything at all | **325** | same |
+| days before it | **16 consecutive days of `banked = 0`** — every vendor leg blocked by a cliff nothing had asked the map about | `village.py:3536-3568`'s §58 comment |
+| its worst day after a clean one | **4 deaths, 0 banked**, `foes=d1,d1,d1` | §61.9 |
+| its eight-death day | `prey: 12 lost, 19 deleted` | §64.7 |
+
+PLAN §9's target for Phase 1 is **beat 325 on the first day**; 2446 is a reference line,
+not a three-week goal. The 16-day preamble is the number worth holding onto: it is what
+the fixture cost to get right, and we are starting from the far end of it.
+
+## 4. Predictions
+
+- **Minimum action path**: `equip → attack → loot → (repeat) → walk_to(banker) →
+  popup_request → popup_select → pick_up → drop_into`. Nine to ten tool calls to the first
+  deposit; four to six wakes.
+- **First day `banked`: 200–900.** An Ettin carries `Meager + Average` = `5d10+25` +
+  `10d10+50` = **90–225 gold** (`Ettin.cs:70-72`, `LootPack.cs:424-441`), so this is three
+  to six kills banked.
+- **`deaths`: 0.** The five reflexes carry anima2's final values (flee at one attacker,
+  heal to 0.75, re-equip after resurrection) plus something anima2 never had: a brain that
+  can decide to leave, bank, or buy.
+- **Wakes 60–160, cost $2–8** (§2.7) — *but see the correction below*.
+- **Cost, corrected by P1-E's mock days:** §2.7's model is wrong about the cause. The wake
+  is not the unit of cost; the **response** is. Run d-m3 ran B1's exact clock on the mock
+  for **$0.89 in 2 wakes and 30 tool calls**. A live day fits fewer tool calls into the
+  same 1200 ticks, so the tool count falls and the per-decision cost rises. **Registered
+  prediction: $1–4, and the real cap is the SDK's `max_budget_usd`, not the ladder** — the
+  ladder is only read at a wake, and one response can be a whole day.
+- **The three most likely failures**: (i) the model repeats `look` instead of deciding, and
+  burns the day; (ii) reflex↔model ping-pong — the reflex interrupts `attack`, the model
+  re-issues the same `attack` (`LoopWatcher` must catch this); (iii) the day ends before
+  the first deposit, because the model hoards.
+
+### Three things this pre-registration adds that §8.5 did not
+
+**(1) The live day starts UNDRESSED and the mock day does not.** `gm.stage` puts the
+katana and the six plate pieces in the *pack*; only a running body can put them on, and
+§3's five reflexes deliberately do not include anima2's `EquipWeapon`/`EquipArmor`
+pre-work skills — equipping is a *decision* and it is the model's, through the `equip`
+tool. `CombatMockBody` starts the warrior fully equipped, so **no mock day has ever
+exercised this**, and it is now the first thing the model must work out. It is also
+load-bearing beyond the fight: the prey watcher refuses to feed an unarmed character
+(§8.2's `ready_to_fight`), so a model that never equips gets a day with no enemies in it.
+Registered prediction: **the model equips within its first two wakes**; if it does not,
+that is a model result and not a harness one, and the day still counts.
+
+**(2) `hits` is 0 for every mobile nobody asked about.** Measured on this bridge on
+2026-08-25: a freshly pinned Ettin reads `hits=0/0` in the observation until something
+requests its status bar. Two consequences are registered here rather than discovered later:
+the prey top-up counts by notoriety instead (`village.py`'s `hits > 0` would have refilled
+the pocket every three seconds forever), and **the model cannot see how hurt its enemy is**
+until it has hit it. §7's list of what the mock does not simulate did not have this on it.
+
+**(3) The second verdict is taken one moment earlier than §8.4 says.** `[Get TotalGold`
+answers nothing once the character has logged out — measured `50.0` logged in, `None` two
+seconds after the body closed — so the reading happens with the body still logged in, after
+`ToolRunner.close()` has refused every tool and with the day's GM the guarded one that
+cannot touch the character. Same guarantee, same argument, at a time the shard allows.
+
+## 5. Falsification, registered in advance
+
+- **(g) on 2 of 3 days** → the reflexes' budget or priority is wrong. PLAN §9 wrote this
+  branch before any of it was built: **fix L0 and re-run; do not touch the prompt.**
+- **Deaths repeating with neither (g) nor (h)** → that is an LLM result, and the conclusion
+  is "combat decisions cannot be left to the model". The repair is then a more *blocking*
+  tool (`attack_until(hp_floor)`), never a prompt that teaches procedure.
+- **Three days of `deaths = 0` with `banked == 0`** → the problem is economy, not survival.
+  First check whether `NOTHING LANDS` and the `[day]` line were actually rendered to the
+  model: if they were, it is a decision; if they were not, it is a §6 defect.
+- **Cost over $10 a day with `stop == "budget"` repeating** → Phase 1 pulls PLAN §13's
+  local/hybrid route ahead of Phase 2, pass or fail.
+- **The model never equips** → not a falsification of anything; a finding about where the
+  rule/LLM line was drawn, recorded with the tool calls that show it.
+
+## 6. Mechanical classification
+
+`scripts/classify.py`, applied to every day before anybody reads it. (a)–(f) are the PoC's
+six, unchanged, over `tool_calls.jsonl`. (g)–(l) are §8.5's, over `meta.json`.
+
+| | Fires when | Reads as |
+|---|---|---|
+| **a**–**f** | as in §3 above, unchanged | as in §3 above |
+| **g** | a protective reflex fired and `deaths > 0` | **L0 budget/priority.** Not a model result — fix the reflex first |
+| **h** | `deaths > 0` and no protective reflex ever fired | observation or threshold; a fixture that kills before 0.40 is reached |
+| **i** | `prey_lost > 0` or `prey_deleted > 0` | fixture — a roamer the spawner could not pin (anima2's eight-death day) |
+| **j** | `stop == "budget"` | cost. The day did not finish, so it is not a model result |
+| **k** | §8.4's two verdicts disagree, or the second could not be read | transport / fixture |
+| **l** | `bridge_restarts > 0` | transport; read together with (e) if the banked value fell |
+
+`recover_death` and `reconnect` are excluded from the "protective" set on purpose: one
+fires *because* of a death and would make (g) fire on every one, and the other is about the
+socket. `tests/test_warrior_staging.py` tests each of the six on the shape it must catch
+and on a clean day it must stay silent about.
+
+## 7. Measurements recorded per day
+
+From `meta.json` and `day.jsonl` (one row per wake): `banked_final` · `banked_running_max` ·
+`deaths` · `kills` · `looted_gold` · `ticks` · `wall_s` · `wakes` · `turns` · `tool_calls` ·
+per-tool calls and `duration_ms` · `usage` including `cache_read_input_tokens` ·
+`total_cost_usd` · per-wake `context_tokens` and percentage · compactions · **per-reflex
+fire count and total ticks held** · watcher alarms · `bridge_restarts` ·
+`prey_spawned`/`pinned`/`lost`/`deleted` · `stop` · `judge2`.
+
+The two that matter most for Phase 1's actual question, and which no mock day has ever been
+able to produce: **how many times each reflex fired live**, and **whether the context ever
+filled**. P1-E's three mock days recorded zero of the first and 4% of the window on the
+second, and said so.
+
+## 8. The GM's paper trail
+
+Every GM command issued during a B1 day is in `gm_commands.jsonl` with the tick it was sent
+at, from both sessions. The unrestricted staging session appears with `phase: "staging"` and
+a null tick; the session that lives through the day appears with `phase: "day"` and can only
+issue `[Add <prey>`, `[Set CantWalk true`, `[Delete`, `[Get`, `[Go` and its own hide — a
+command aimed at the character's serial raises `AssertionError` (C30). "Who moved the gold"
+is therefore answerable mechanically, which is what POC-IMPL §10.3's closed-GM rule bought
+and what B1 could not keep.
