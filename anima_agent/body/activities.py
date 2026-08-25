@@ -67,7 +67,7 @@ from ..anima2.contract import (
 )
 from ..anima2.geometry import DIRECTION_DELTAS, chebyshev, direction_toward
 from ..obs.labels import graphic_name, layer_name, notoriety_name
-from .protocols import Outcome, SensedSnapshot
+from .protocols import Outcome, SensedSnapshot, interrupted_took_body
 from .sensed import BANK_OPEN_PREFIX, bank_is_open, entry_text
 
 #: UO's direction table, as the model is told it in the system prompt (§8).
@@ -1288,23 +1288,6 @@ OFFER_REOPEN_ATTEMPTS = 4
 BUY_CONFIRM_TIMEOUT = 10
 #: `skills/market.py:284`: ticks to wait for the pack/purse to confirm a sale.
 SELL_CONFIRM_TIMEOUT = 10
-
-#: §2.4 rule 1: a reflex taking the body resolves the tool in flight as `interrupted`,
-#: and `wait_for_event` is the one tool in this module that reads that event itself and
-#: has to phrase it. The sentence is §3.3's, and the name is §2.4's.
-#:
-#: **A temporary home.** P1-B owns `body/protocols.py` and has the same constant there
-#: as `INTERRUPTED_TOOK_BODY` / `interrupted_took_body()`; the moment that commit
-#: lands, this becomes an import and the function below one line shorter. It is a copy
-#: today only because a commit of this module that imported a symbol nobody has pushed
-#: yet would leave `main` unimportable for everyone else in the worktree.
-INTERRUPTED_TOOK_BODY = "interrupted: {reflex} took the body — {reason}"
-
-
-def interrupted_took_body(reflex: str, reason: str) -> str:
-    """`interrupted: survive took the body — hp 39/150, 3 hostiles within 6`."""
-    return INTERRUPTED_TOOK_BODY.format(reflex=reflex, reason=reason)
-
 
 #: Second-budgets §4 gives the new tools. `attack` takes its own from the model.
 ATTACK_DEADLINE_S = 60.0
