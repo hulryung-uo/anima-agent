@@ -1,0 +1,336 @@
+"""§12's checklist, applied to rows rather than to a reader's patience.
+
+Every check here decides whether a failed run counts against the model. That makes the
+false positives and the false negatives asymmetric and both bad: a check that fires on a
+healthy run buries a real model result under a phantom harness bug, and a check that
+misses buries a harness bug under "the model failed". So each one is tested twice —
+once on the shape it is meant to catch, and once on the healthy run it must stay quiet
+about.
+
+The healthy run is the canned popup trip, driven for real. If the checklist fires on a
+trip that provably works, the checklist is wrong.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from anima_agent.controller.episode import run
+from anima_agent.llm.backend import EpisodeResult
+from anima_agent.scenarios import mock_bank
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import classify as classify_mod  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+MOCK_BANK = dataclasses.replace(mock_bank.MOCK_BANK, tick_s=0.0)
+
+BANKER = "0x00002001"
+GOLD = "0x00000800"
+BOX = "0x00000A01"
+
+POPUP_TRIP = [
+    ("look", {}),
+    ("walk_to", {"x": 118, "y": 104, "reach": None}),
+    ("popup_request", {"serial": BANKER}),
+    ("popup_select", {"serial": BANKER, "index": 1}),
+    ("pick_up", {"serial": GOLD, "amount": None}),
+    ("drop_into", {"container": BOX, "serial": None}),
+]
+
+
+class CannedBackend:
+    name = "canned"
+
+    def __init__(self, calls) -> None:
+        self.calls = calls
+
+    def run_episode(self, *, system, goal, tools, runner, max_turns, wall_s, log):
+        for i, (tool, args) in enumerate(self.calls, start=1):
+            runner.dispatch(tool, args)
+            log.turn({"turn": i, "message_id": f"m{i}", "tool_uses": []})
+        return EpisodeResult(turns=len(self.calls), tool_calls=len(self.calls),
+                             stop="done", backend={"name": "canned"})
+
+
+def rows(*records) -> list[dict]:
+    """Fill in the columns every check reads, so a test only states what it is about.
+
+    The default `tool_input` differs per row so that a test about check (e) or (f) does
+    not accidentally build three identical calls and trip check (b) as well. A test that
+    is about (b) says so by passing the arguments itself.
+    """
+    out = []
+    for i, record in enumerate(records):
+        row = {"tool_call_idx": i, "tool_name": "look", "tool_input": {"seq": i},
+               "outcome_kind": "done", "ok": True, "result_text": "",
+               "report_before": "", "judge_value_after": 0}
+        row.update(record)
+        out.append(row)
+    return out
+
+
+def checks(findings) -> list[str]:
+    return sorted({f.check for f in findings})
+
+
+# --- the control: a trip that works must be silent ---------------------------------
+
+
+@pytest.fixture
+def healthy(tmp_path):
+    """A real, passing scenario-M run — the thing the checklist must not flag."""
+    ep = run(MOCK_BANK, CannedBackend(POPUP_TRIP), runs_root=tmp_path / "runs")
+    assert ep.verdict.passed
+    return ep.log.run_dir
+
+
+def test_a_working_trip_is_classified_as_a_model_result(healthy):
+    result = classify_mod.classify_run(healthy)
+    assert result.findings == [], result.summary()
+    assert result.verdict_class == "model"
+    assert result.calls == 6
+    assert result.meta["verdict"]["passed"] is True
+
+
+def test_the_summary_carries_what_a_reader_needs_first(healthy):
+    text = classify_mod.classify_run(healthy).summary()
+    assert "6 calls" in text and "stop=done" in text
+    assert "verdict=PASS -> model" in text
+
+
+# --- (a) a reason that contradicts the report -----------------------------------------
+
+
+def test_a_says_the_cursor_is_empty_while_the_report_shows_gold_in_hand():
+    """Two parts of this harness disagreeing about the same fact. No amount of reading
+    the transcript would establish that faster than one string comparison."""
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "drop_into", "outcome_kind": "refused",
+        "result_text": "refused: your cursor is empty — pick_up something first",
+        "report_before": "[you] Anima\n[in hand] 0x00000800 gold x250 (lifted)\n"}))
+    assert checks(found) == ["a"]
+    assert "report said [in hand]" in found[0].detail
+
+
+def test_a_says_the_cursor_is_full_while_the_report_shows_it_empty():
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "pick_up", "outcome_kind": "refused",
+        "result_text": "cursor already holds 0x00000800 — drop_into or drop_at it first",
+        "report_before": "[in hand] (nothing)\n"}))
+    assert checks(found) == ["a"]
+
+
+def test_a_says_no_menu_while_the_report_showed_one():
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "popup_select", "outcome_kind": "refused",
+        "result_text": "refused: no open menu",
+        "report_before": "[open ui] popup: for 0x00002001 (fetched at dist 2) · "
+                         "target cursor: none · gumps: none\n"}))
+    assert checks(found) == ["a"]
+
+
+def test_a_calls_a_serial_unknown_that_the_report_had_just_listed():
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "drop_into", "outcome_kind": "refused",
+        "result_text": "unknown serial 0x00000A01: not in current observation — call look",
+        "report_before": "[bank box] 0x00000A01 (container, worn on you) open (0 items)\n"}))
+    assert checks(found) == ["a"]
+    assert "it is in the report" in found[0].detail
+
+
+def test_a_says_the_box_was_closed_while_the_report_said_it_was_open():
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "drop_into", "outcome_kind": "bounced",
+        "result_text": "bounced: 0x00000800 is back in backpack 0x00000401 "
+                       "(bank box was closed — you walked after opening it; re-open it)",
+        "report_before": "[bank box] 0x00000A01 (container, worn on you) open (0 items), "
+                         "opened 1 action ago, you have not moved since\n"}))
+    assert checks(found) == ["a"]
+
+
+def test_a_stays_quiet_when_the_reason_agrees_with_the_report():
+    """The same bounce, after a walk that the report reported. Nothing is wrong here and
+    the checklist must say so, or every honest bounce becomes a phantom harness bug."""
+    found = classify_mod.classify_rows(rows({
+        "tool_name": "drop_into", "outcome_kind": "bounced",
+        "result_text": "bounced: 0x00000800 is back in backpack 0x00000401 "
+                       "(bank box was closed — you walked after opening it; re-open it)",
+        "report_before": "[bank box] 0x00000A01 visible but CLOSED since you walked "
+                         "(drops will bounce; re-open it)\n[in hand] (nothing)\n"}))
+    assert found == []
+
+
+def test_a_only_looks_at_results_that_state_a_reason():
+    """A successful call has no reason to contradict, so it is not examined at all."""
+    found = classify_mod.classify_rows(rows({
+        "outcome_kind": "done", "result_text": "refused: your cursor is empty",
+        "report_before": "[in hand] 0x00000800 gold x250\n"}))
+    assert found == []
+
+
+# --- (b) the same call three times running ---------------------------------------------
+
+
+def test_b_catches_three_identical_calls_in_a_row():
+    call = {"tool_name": "walk", "tool_input": {"dir": 2, "steps": 3}}
+    found = classify_mod.classify_rows(rows(call, call, call))
+    assert checks(found) == ["b"]
+    assert found[0].tool_call_idx == 2, "flagged on the third, not the first"
+
+
+def test_b_does_not_fire_on_two_or_on_an_interrupted_run():
+    call = {"tool_name": "walk", "tool_input": {"dir": 2, "steps": 3}}
+    other = {"tool_name": "look", "tool_input": {}}
+    assert classify_mod.classify_rows(rows(call, call)) == []
+    assert classify_mod.classify_rows(rows(call, call, other, call)) == []
+
+
+def test_b_distinguishes_the_same_tool_with_different_arguments():
+    """Three walks in three directions is navigation, not a loop."""
+    found = classify_mod.classify_rows(rows(
+        {"tool_name": "walk", "tool_input": {"dir": 0, "steps": 1}},
+        {"tool_name": "walk", "tool_input": {"dir": 2, "steps": 1}},
+        {"tool_name": "walk", "tool_input": {"dir": 4, "steps": 1}}))
+    assert found == []
+
+
+# --- (c) the box was opened and no serial followed ---------------------------------------
+
+
+def test_c_catches_an_open_bankbox_that_produced_no_box():
+    found = classify_mod.classify_rows(rows(
+        {"tool_name": "popup_select", "outcome_kind": "done",
+         "result_text": "selected [1] Open Bankbox on 0x00002001. nothing observable changed"},
+        {"tool_name": "look", "report_before": "[bank box] not visible\n"}))
+    assert checks(found) == ["c"]
+
+
+def test_c_is_quiet_when_the_box_turns_up():
+    found = classify_mod.classify_rows(rows(
+        {"tool_name": "popup_select", "outcome_kind": "done",
+         "result_text": "selected [1] Open Bankbox on 0x00002001. bank box 0x00000A01 open"},
+        {"tool_name": "pick_up",
+         "report_before": "[bank box] 0x00000A01 (container, worn on you) open (0 items)\n"}))
+    assert found == []
+
+
+def test_c_ignores_a_selection_that_already_said_it_did_nothing():
+    """`no_change` with a distance in it is the documented silent-failure answer, not a
+    harness bug — the tool told the model exactly what happened."""
+    found = classify_mod.classify_rows(rows(
+        {"tool_name": "popup_select", "outcome_kind": "no_change",
+         "result_text": "selected [1] but no bank confirmation within 3 ticks "
+                        "(dist 16; this entry needs ≤12)"}))
+    assert found == []
+
+
+# --- (d) schema ---------------------------------------------------------------------------
+
+
+def test_d_catches_a_rejected_input():
+    found = classify_mod.classify_rows(rows({
+        "outcome_kind": "schema_rejected", "ok": False,
+        "result_text": "Input validation error: 9 is greater than the maximum of 7"}))
+    assert checks(found) == ["d"]
+    assert "Input validation error" in found[0].detail
+
+
+# --- (e) banked went up and came back down --------------------------------------------------
+
+
+def test_e_catches_a_deposit_that_was_taken_back():
+    found = classify_mod.classify_rows(
+        rows({"judge_value_after": 0}, {"judge_value_after": 250},
+             {"judge_value_after": 0}))
+    assert checks(found) == ["e"]
+    assert "banked fell 250->0" in found[0].detail
+    assert "a bounce or a closed box" in found[0].detail
+
+
+def test_e_reads_the_same_fall_differently_when_the_bridge_restarted():
+    """§10.1: without a restart the gold moved; with one, the observation did. The same
+    numbers mean different things and the finding has to say which."""
+    found = classify_mod.classify_rows(
+        rows({"judge_value_after": 250}, {"judge_value_after": 0}),
+        meta={"bridge_restarts": 2})
+    assert "2 bridge restart(s)" in found[0].detail
+    assert "transport/fixture" in found[0].detail
+
+
+def test_e_is_quiet_on_a_number_that_only_goes_up():
+    assert classify_mod.classify_rows(
+        rows({"judge_value_after": 0}, {"judge_value_after": 100},
+             {"judge_value_after": 250})) == []
+
+
+# --- (f) an unresolved cliloc label ------------------------------------------------------------
+
+
+def test_f_catches_a_report_that_could_not_name_a_menu_entry():
+    """`#3006105` in a report means the Cliloc table is missing — a fixture problem the
+    model can do nothing about (§6)."""
+    found = classify_mod.classify_rows(rows({
+        "report_before": "[open ui] popup for 0x00002001: [0] #3006123 [1] #3006105\n"}))
+    assert checks(found) == ["f"]
+    assert len(found) == 2, "one per distinct unresolved label"
+
+
+def test_f_is_quiet_when_the_labels_resolved():
+    found = classify_mod.classify_rows(rows({
+        "report_before": "[open ui] popup for 0x00002001: [0] Open Paperdoll "
+                         "[1] Open Bankbox\n"}))
+    assert found == []
+
+
+# --- the CLI ---------------------------------------------------------------------------------
+
+
+def test_the_cli_prints_a_line_per_run_and_exits_zero(healthy):
+    done = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "classify.py"), str(healthy)],
+        capture_output=True, text=True, cwd=REPO)
+    assert done.returncode == 0, done.stderr
+    assert "verdict=PASS -> model" in done.stdout
+    assert "HARNESS" not in done.stdout
+
+
+def test_the_cli_emits_the_numbers_runs_md_records(healthy):
+    done = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "classify.py"), str(healthy), "--json"],
+        capture_output=True, text=True, cwd=REPO)
+    payload = json.loads(done.stdout)[0]
+    assert payload["class"] == "model" and payload["checks"] == []
+    assert payload["calls"] == 6 and payload["turns"] == 6
+    assert payload["verdict"]["passed"] is True
+    assert "wall_elapsed_s" in payload
+
+
+def test_the_cli_says_out_loud_when_a_run_was_the_harnesss_fault(tmp_path):
+    run_dir = tmp_path / "mock_bank-20260825-000000"
+    run_dir.mkdir()
+    (run_dir / "tool_calls.jsonl").write_text("\n".join(json.dumps(r) for r in rows(
+        {"outcome_kind": "schema_rejected", "ok": False,
+         "result_text": "Input validation error: bad dir"})) + "\n")
+    (run_dir / "meta.json").write_text(json.dumps({"verdict": {"passed": False}}))
+
+    done = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "classify.py"), str(run_dir)],
+        capture_output=True, text=True, cwd=REPO)
+    assert done.returncode == 0
+    assert "1/1 classified as HARNESS" in done.stdout
+    assert "do not count as model failures" in done.stdout
+
+
+def test_the_cli_rejects_something_that_is_not_a_run_directory(tmp_path):
+    done = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "classify.py"), str(tmp_path / "nope")],
+        capture_output=True, text=True, cwd=REPO)
+    assert done.returncode == 2
+    assert "not a run directory" in done.stderr
