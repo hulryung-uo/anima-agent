@@ -426,7 +426,11 @@ def test_terrain_is_the_bridges_own_wire_shape(bank_world):
     body = bank_world()
     terrain = body.observe().terrain
     side = 2 * TERRAIN_RADIUS + 1
-    assert terrain["origin"] == [100, 100]
+    # The TOP-LEFT corner of the window, not the player: `anima-core`'s `TerrainView`
+    # defines `origin` as "the player minus radius on both axes, clamped at the map
+    # origin", and a mock that sent the centre would agree only with a reader making the
+    # same mistake (found live on Day 4 — the shard's maps were off by six tiles).
+    assert terrain["origin"] == [100 - TERRAIN_RADIUS, 100 - TERRAIN_RADIUS]
     assert terrain["radius"] == TERRAIN_RADIUS
     assert terrain["side"] == side
     assert len(terrain["walk"]) == side * side
@@ -438,11 +442,11 @@ def test_terrain_is_the_bridges_own_wire_shape(bank_world):
 def test_terrain_marks_walls_mobiles_and_the_map_edge(bank_world):
     body = bank_world(banker_at=(103, 100))
     terrain = body.observe().terrain
-    r, side = terrain["radius"], terrain["side"]
+    side = terrain["side"]
     ox, oy = terrain["origin"]
 
     def at(x: int, y: int) -> str:
-        return terrain["walk"][(y - oy + r) * side + (x - ox + r)]
+        return terrain["walk"][(y - oy) * side + (x - ox)]
 
     assert at(105, 100) == "#", "the wall"
     assert at(105, 97) == ".", "and the gap north of its tip"
@@ -453,9 +457,9 @@ def test_terrain_marks_walls_mobiles_and_the_map_edge(bank_world):
 def test_terrain_marks_tiles_outside_bounds_as_blocked(bank_world):
     body = bank_world(player_at=(2, 2), wall=None, banker_at=(40, 40))
     terrain = body.observe().terrain
-    r, side = terrain["radius"], terrain["side"]
+    side = terrain["side"]
     ox, oy = terrain["origin"]
-    assert terrain["walk"][(-1 - oy + r) * side + (2 - ox + r)] == "#"
+    assert terrain["walk"][(-1 - oy) * side + (2 - ox)] == "#"
 
 
 # --- the fixture itself -----------------------------------------------------------

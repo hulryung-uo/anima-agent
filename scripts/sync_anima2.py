@@ -452,10 +452,17 @@ def patch_contract(text: str) -> str:
     # on the wire and no further —
     #   {"origin": [ox, oy], "radius": r, "side": 2r+1,
     #    "walk": "..#..", "z": [...], "doors": [[index, serial], ...]}
-    # with tile (x, y) at index `(y - oy + r) * side + (x - ox + r)` and '#' meaning
-    # not walkable. `None` when the bridge has no map data loaded or the caller did
-    # not ask (`IpcBody.observe(terrain_radius=0)`), which is a real state the brain
-    # must be able to see: no terrain is not the same as no walls.
+    # with tile (x, y) at index `(y - oy) * side + (x - ox)` and '#' meaning not
+    # walkable. `origin` is the window's TOP-LEFT CORNER — `anima-core`'s
+    # `TerrainView` documents it as "the player minus `radius` on both axes, clamped
+    # at the map origin". POC-IMPL §3 wrote the index as `(y-oy+r)*side + (x-ox+r)`,
+    # which double-counts the radius; that was corrected on Day 4 after the shard's
+    # maps came back offset by six tiles in both axes. The clamp is the second reason
+    # not to assume the centre: near a map edge the window stops moving and the player
+    # sits off-centre inside it.
+    # `None` when the bridge has no map data loaded or the caller did not ask
+    # (`IpcBody.observe(terrain_radius=0)`), which is a real state the brain must be
+    # able to see: no terrain is not the same as no walls.
     terrain: dict | None = None""",
         where=where,
         patch=4,

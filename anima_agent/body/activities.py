@@ -274,12 +274,15 @@ def terrain_blocked(terrain: Any, x: int, y: int) -> bool | None:
         return None
     try:
         ox, oy = terrain["origin"]
-        r = int(terrain["radius"])
         side = int(terrain["side"])
         walk = terrain["walk"]
     except (KeyError, TypeError, ValueError):
         return None
-    ix, iy = x - ox + r, y - oy + r
+    # `origin` is the window's TOP-LEFT corner (anima-core `TerrainView`), so there is
+    # no radius in this arithmetic. Adding one shifts the whole map by six tiles, which
+    # is self-consistent against a mock that makes the same mistake and wrong against
+    # every shard — found live on Day 4.
+    ix, iy = x - ox, y - oy
     if not (0 <= ix < side and 0 <= iy < side):
         return None
     index = iy * side + ix

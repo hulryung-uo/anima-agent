@@ -334,7 +334,9 @@ def test_a_name_survives_a_flicker_and_is_dropped_after_three(bank_world):
 def test_terrain_rides_through_untouched(bank_world):
     s = sensed(bank_world())
     terrain = s.snapshot().terrain
-    assert terrain["side"] == 13 and terrain["origin"] == [100, 100]
+    # `origin` is the window's top-left corner, so the player at (100,100) with r=6
+    # puts it at (94,94) — see `obs/terrain.py`.
+    assert terrain["side"] == 13 and terrain["origin"] == [94, 94]
 
 
 def test_pos_history_records_every_observation(bank_world):

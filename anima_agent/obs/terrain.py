@@ -5,8 +5,11 @@
     {"origin": [ox, oy], "radius": r, "side": 2r+1,
      "walk": "..#..", "z": [...], "doors": [[index, serial], ...]}
 
-with tile ``(x, y)`` at index ``(y - oy + r) * side + (x - ox + r)`` and ``'#'`` meaning
-not walkable. `RoutedMockBody._terrain()` synthesises exactly that dict, so one renderer
+with tile ``(x, y)`` at index ``(y - oy) * side + (x - ox)`` and ``'#'`` meaning not
+walkable. **`origin` is the TOP-LEFT CORNER**, not the centre: `anima-core`'s
+`TerrainView` documents it as "the player minus `radius` on both axes, clamped at the
+map origin", and the clamp is why it cannot be assumed to be the player at all — near a
+map edge the window stops moving and the player sits off-centre inside it. `RoutedMockBody._terrain()` synthesises exactly that dict, so one renderer
 serves both bodies and the map the model reads offline is the map it reads live.
 
 Two things are drawn *over* the terrain rather than read from it: the player (`@`, always
@@ -56,7 +59,7 @@ def tile_char(terrain: dict | None, x: int, y: int) -> str | None:
     radius = int(terrain.get("radius", DEFAULT_RADIUS))
     side = int(terrain.get("side", 2 * radius + 1))
     ox, oy = _origin(terrain)
-    cx, cy = x - ox + radius, y - oy + radius
+    cx, cy = x - ox, y - oy
     if not (0 <= cx < side and 0 <= cy < side):
         return None
     idx = cy * side + cx
@@ -121,7 +124,6 @@ def render_map(
     water_idx = set(terrain.get("water") or ())
     side = int(terrain.get("side", 2 * int(terrain.get("radius", radius)) + 1))
     ox, oy = _origin(terrain)
-    t_radius = int(terrain.get("radius", radius))
 
     in_window = [m for m in mobiles
                  if abs(m.pos.x - px) <= radius and abs(m.pos.y - py) <= radius
@@ -140,7 +142,7 @@ def render_map(
             if (x, y) in at_tile:
                 row.append(at_tile[(x, y)])
                 continue
-            idx = (y - oy + t_radius) * side + (x - ox + t_radius)
+            idx = (y - oy) * side + (x - ox)
             ch = tile_char(terrain, x, y)
             if ch is None:
                 saw_unknown = True

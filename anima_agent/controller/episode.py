@@ -166,10 +166,6 @@ def run(
 ) -> EpisodeRun:
     log = log or WatchingLogger.create(runs_root, scenario.name)
     started = time.time()
-    body = scenario.make_body()
-    sensed = SensedBody(body, tick_s=scenario.tick_s)
-    loop = BodyLoop(sensed, tick_s=scenario.tick_s)
-
     meta: dict[str, Any] = {
         "scenario": scenario.name,
         "goal": scenario.goal,
@@ -184,6 +180,28 @@ def run(
         **(scenario.meta or {}),
         **(extra_meta or {}),
     }
+
+    try:
+        body, staged_meta = _make_body(scenario)
+    except Exception as exc:
+        # Staging a live shard can fail in a dozen ways and none of them are the
+        # model's: a login the server refused, a `[Set X Y Z` from too far away, a
+        # bridge with no map data. §10.1 files all of it as `fixture_failed`, and the
+        # model is never called (§10.3).
+        meta["staging_error"] = f"{type(exc).__name__}: {exc}"
+        log.meta({**meta, "stop": "fixture_failed",
+                  "ended_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                  "wall_elapsed_s": round(time.time() - started, 2)})
+        failed = Verdict(passed=False, banked=0, carried=0, box=None,
+                         reason=meta["staging_error"])
+        return EpisodeRun(
+            result=EpisodeResult(turns=0, tool_calls=0, stop="fixture_failed"),
+            verdict=failed, baseline=failed, running_max=0, log=log,
+            meta=log.read_meta())
+    meta.update(staged_meta)
+
+    sensed = SensedBody(body, tick_s=scenario.tick_s)
+    loop = BodyLoop(sensed, tick_s=scenario.tick_s)
 
     if on_tool_call is not None and isinstance(log, WatchingLogger):
         # The verdict is re-taken here rather than read off the row: the row carries
@@ -242,6 +260,21 @@ def run(
     finally:
         loop.stop(STOP_TIMEOUT_S)
         log.close()
+
+
+def _make_body(scenario: Scenario) -> tuple[Any, dict]:
+    """`make_body()` may return a body, or a body and what making it discovered.
+
+    Scenario M's world is a literal, so there is nothing to learn from building it.
+    Staging a shard learns the account it created, where the banker actually settled and
+    which data directory the bridge read — facts that do not exist until it has run and
+    that the run record is useless without (§9.4).
+    """
+    made = scenario.make_body()
+    if isinstance(made, tuple) and len(made) == 2:
+        body, extra = made
+        return body, dict(extra or {})
+    return made, {}
 
 
 def _finish(

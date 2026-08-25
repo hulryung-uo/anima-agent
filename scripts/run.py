@@ -29,26 +29,39 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, not an installed entry po
     sys.path.insert(0, str(REPO_ROOT))
 
 from anima_agent.controller import episode as episode_mod  # noqa: E402
+from anima_agent.controller.episode import WatchingLogger  # noqa: E402
 from anima_agent.judge import Verdict  # noqa: E402
+from anima_agent.scenarios import shard_bank  # noqa: E402
 from anima_agent.scenarios.base import Scenario  # noqa: E402
 from anima_agent.scenarios.mock_bank import MOCK_BANK  # noqa: E402
 
-SCENARIOS: dict[str, Scenario] = {"mock_bank": MOCK_BANK}
+SCENARIO_NAMES = ("mock_bank", "shard_bank")
 
 #: How much of a tool result to show on one line. The whole thing is in the log; the
 #: screen wants the sentence that says what happened.
 LINE_WIDTH = 96
 
 
-def build_scenario(name: str, args) -> Scenario:
+def build_scenario(name: str, args, run_dir=None) -> Scenario:
     """The scenario, with the run's own budgets substituted in.
 
     `max_turns` and `wall_s` are properties of the *run*, not of the world, so a bake-off
-    that varies them is still running scenario M and the log says which budget it had.
+    that varies them is still running the same scenario and the log says which budget it
+    had.
+
+    Scenario S needs `run_dir` up front: staging spawns two bridge subprocesses and both
+    of their stderr logs belong in the run directory, so the logger has to exist before
+    the world does (§D23 — an undrained stderr pipe deadlocks the bridge).
     """
     import dataclasses
 
-    scenario = SCENARIOS[name]
+    if name == "shard_bank":
+        scenario = shard_bank.scenario(
+            run_dir=run_dir, host=args.host, port=args.port,
+            bridge=args.bridge, data_dir=args.data_dir,
+            gold=args.gold, suffix=args.suffix)
+    else:
+        scenario = MOCK_BANK
     changes = {}
     if args.max_turns is not None:
         changes["max_turns"] = args.max_turns
@@ -90,7 +103,7 @@ def print_call(row: dict, turn: int, verdict: Verdict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", default="mock_bank", choices=sorted(SCENARIOS))
+    parser.add_argument("--scenario", default="mock_bank", choices=SCENARIO_NAMES)
     parser.add_argument("--backend", default="claude_sdk")
     parser.add_argument("--model", default="claude-opus-5")
     parser.add_argument("--effort", default="medium",
@@ -102,13 +115,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cli-path", default=None)
     parser.add_argument("--max-budget-usd", type=float, default=5.0)
     parser.add_argument("--quiet", action="store_true", help="verdict and run dir only")
+    live = parser.add_argument_group("shard_bank only")
+    live.add_argument("--host", default="127.0.0.1")
+    live.add_argument("--port", type=int, default=2594)
+    live.add_argument("--bridge", default=None, help="path to the anima-agent binary")
+    live.add_argument("--data-dir", default=None, help="UO client data (map/speech/cliloc)")
+    live.add_argument("--gold", type=int, default=100, help="what the GM stages")
+    live.add_argument("--suffix", default=None, help="account-name suffix; default is fresh")
     args = parser.parse_args(argv)
 
     # An inherited API key would silently switch billing away from the subscription
     # this project measured its costs on (§9.3).
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
-    scenario = build_scenario(args.scenario, args)
+    # The logger first: scenario S stages into its run directory, so the directory has
+    # to exist before the world does.
+    log = WatchingLogger.create(args.runs_root, args.scenario)
+    scenario = build_scenario(args.scenario, args, run_dir=log.run_dir)
     backend = build_backend(args)
 
     print(f"=== {scenario.name} · {backend.name} {args.model} effort={args.effort} "
@@ -119,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     ep = episode_mod.run(
         scenario, backend,
-        runs_root=args.runs_root,
+        log=log,
         tag=args.tag,
         on_tool_call=None if args.quiet else print_call,
     )
@@ -130,6 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     print()
     if not ep.baseline.passed:
         print(f"FIXTURE FAILED before the model ran: {ep.baseline.reason}")
+    for key in ("account", "banker_serial", "banker_pos", "start_pos", "bridge_restarts"):
+        if key in ep.meta:
+            print(f"{key}: {ep.meta[key]}")
     print(f"verdict: {'PASS' if verdict.passed else 'FAIL'}  "
           f"banked={verdict.banked} carried={verdict.carried} "
           f"box={verdict.box and f'0x{verdict.box:08X}'} "

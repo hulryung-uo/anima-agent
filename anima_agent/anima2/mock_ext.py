@@ -471,10 +471,14 @@ class RoutedMockBody(MockBody):
         """
         r = TERRAIN_RADIUS
         side = 2 * r + 1
-        ox, oy = self.player.pos.x, self.player.pos.y
+        # The wire's `origin` is the window's TOP-LEFT corner — the player minus the
+        # radius — not the player. `anima-core`'s `TerrainView` says so, and a mock that
+        # sent the centre instead would agree with a reader that made the same mistake
+        # and disagree with every shard.
+        ox, oy = self.player.pos.x - r, self.player.pos.y - r
         walk = []
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
+        for dy in range(side):
+            for dx in range(side):
                 walk.append("#" if self._is_blocked((ox + dx, oy + dy)) else ".")
         return {
             "origin": [ox, oy],
