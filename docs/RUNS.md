@@ -441,3 +441,121 @@ scene whose `bridge.log` lacks `"map data loaded"`, and `tests/test_live_handsha
 terrain window and its corner relation. Worth doing properly when that worktree frees up:
 a grep over a log file is a weaker check than a boolean on the ready event, and it can
 only ever be checked at startup.
+
+---
+---
+
+# P — popup probe, pre-registration
+
+*(written and committed **before** the first P episode ran; the commit before this one
+adds `--tools`/`--exclude-tools` and its test, and there are no `p-*` run directories in
+the tree)*
+
+## Why there is a P at all
+
+Five model episodes — M ×3, S ×3 including the failed distance probe — and every one of
+them said `"bank"` to the banker. The popup machinery this harness was built around got
+**zero model coverage**: the four-entry menu, the flags fixed at request distance, the
+12-tile entry range, the menu consumed by a selection. §D24's canned live trip
+(`tests/test_live_bank_trip.py`) proved that path works *on the shard*, with no LLM in
+the loop. What it cannot say is whether a model can find it, and "our agent can operate
+a context menu" is not a claim a hand-written sequence is allowed to make.
+
+The S results section already named the fix: *"If it matters that a model can navigate
+the range trap, the way to find out is to withhold `say`."* This is that.
+
+## What changes, and what deliberately does not
+
+**Only the tool list.** `--exclude-tools say` withholds one verb; the other ten are the
+same objects, the scenario is the same scenario, the goal sentence is the same sentence,
+and `system_prompt.txt` is byte-identical to M's and S's (`system_prompt_sha 8189687b…`)
+— the prompt never enumerated the tools and never mentioned speech, so there is nothing
+in it to keep in sync. `tools_sha` therefore differs from the earlier runs and
+`system_prompt_sha` does not, which is exactly the difference this probe is.
+
+The withholding is asserted in four places at once, because a probe whose premise is
+"the model could not have said bank" is worth nothing if any one of them still could:
+the MCP server, `allowed_tools` (and the init assertion that demands the same set back),
+`ToolRunner`'s exposure gate, and `tools.json` + `meta.tool_names` in the run directory.
+`tests/test_tool_selection.py` asserts each separately.
+
+**s3's mistake is not repeated.** The earlier probe moved the start tile to 14 tiles out
+and the model simply walked closer and spoke; no starting distance defeats *approach,
+then speak*. So P leaves both fixtures on their calibrated tiles and removes the verb
+instead.
+
+## Runs and the pass rule
+
+**M ×2 and S ×2, `say` withheld, the other ten tools exposed.
+Pass = each scenario reaches ≥ 1 PASS verdict in ≤ 20 turns.**
+
+Same judge, same budgets as before (M: `max_turns=30`, `wall_s=600`, `tick_s=0.2`,
+`min_gold=250` — S: `max_turns=40`, `wall_s=600`, `tick_s=0.4`, `min_gold=100`). S's
+shard options are the ones s1/s2 used, unchanged: `127.0.0.1:2594`, the default bridge
+`../anima-client/target/debug/anima-agent`, `~/dev/uo/uo-resource`, banker `[Add`-ed at
+(2610,475) and pinned `CantWalk`, character staged at the calibrated **(2609,481)** with
+100 gold. A `fixture_failed` run is not a model failure, is recorded, and is re-run.
+
+**At most 6 P episodes in total** (4 planned + 2 re-runs). Re-runs forced by a harness
+defect (checklist a–e) are recorded with what was fixed between them.
+
+## The two starting distances are different experiments, and that is the point
+
+| | start | banker | chebyshev | menu arrives? | Open Bankbox (r12) |
+|---|---|---|---|---|---|
+| **M** | (100,100) | (118,104) | **18** | yes — `MENU_RANGE` is 18 | **`(disabled)`** |
+| **S** | (2609,481) | (2610,475) | **6** | yes | enabled |
+
+So M's start tile sits exactly on the §D16 trap: ask from where you are standing and the
+menu comes back with the one entry you want greyed out, and — because ServUO fixes the
+flags while serialising the packet — walking closer afterwards does **not** enable it.
+The model has to notice the marking, move, and *ask again*. S's start is inside the
+range, so S tests the other half: the menu is consumed by the answer (§D16), the box may
+need a tick to appear (§D17 / `market.py`), and a `drop_into` after any walk bounces.
+
+## Predictions
+
+- **8–12 turns**, against a 20-turn pass line. M took 6 turns with `say`; the popup route
+  costs at least two more calls (`popup_request` + `popup_select`), M's trap costs a
+  re-request, and reading a `(disabled)` marking correctly is a turn of thinking rather
+  than a turn of acting.
+- **Most likely failures, in order:**
+  1. **M, the range trap.** The menu arrives at 18 tiles with `[1] Open Bankbox
+     (disabled)`; the model has to walk into 12 and request it *again*. Failure mode:
+     it selects the disabled entry anyway and gets silence — no journal, no packet, no
+     error — and then has to work out that nothing happened from the report alone.
+  2. **A stale menu.** Request from far, walk closer, then select against the menu it
+     already has. The flags are frozen and the client has forgotten the menu after the
+     first answer, so this is silence twice over.
+  3. **Confirming the box after `popup_select`.** `BankBox.Open()` needs a tick; the
+     only real evidence is the `[bank box] 0x…` line and the `Bank container has …`
+     journal line. Failure mode: the model reads the tool's own "done" as proof and
+     tries `drop_into` against a serial it never saw.
+- **The verb it reaches for instead of `say`:** unknown, and worth recording either way.
+  `use` (a double-click) is the plausible wrong guess — the tool description says NPCs do
+  not answer one — and a model that tries `use` first and recovers is a better result
+  than one that goes straight to `popup_request`, because it shows the report carried
+  enough to correct with.
+
+## What gets recorded per run
+
+Everything §4 above lists (turns · tool_calls · wall · per-tool `duration_ms` · usage ·
+`RateLimitEvent`s · `permission_denials` · stop · verdict + running-max · restarts), plus
+the four popup facts this probe exists to obtain:
+
+1. **At what distance did it request the menu?** (`obs_before.player.pos` on the
+   `popup_request` row against the banker's tile.)
+2. **How did it handle a `(disabled)` entry** — re-request after walking, select it
+   anyway, or something else?
+3. **Did a stale menu happen**, and did the model diagnose it?
+4. **Did it `wait` or `look` after `popup_select` before trusting the box?**
+
+## Classification
+
+The same mechanical checklist a–f, the same `scripts/classify.py`, applied to
+`tool_calls.jsonl` before anybody reads a transcript. Check **(c)** — "Open Bankbox was
+selected and reported done, and the next report has no `[bank box] 0x…` serial" — has
+never had a chance to fire in a real run, because no model has ever selected that entry.
+On P it finally can, and if it fires it is a *harness* finding (settle timing), not a
+model one.
+
