@@ -27,6 +27,10 @@ OUTCOME_KINDS: frozenset[str] = frozenset(
         "interrupted",
         "schema_rejected",
         "body_error",
+        # Phase 1 verbs (PHASE1-IMPL §4): a fight that ended in a corpse, and a vendor
+        # window that opened but did not carry what was asked for.
+        "killed",
+        "no_offer",
     }
 )
 
