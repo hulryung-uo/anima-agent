@@ -18,17 +18,52 @@ The renderer takes a `SensedSnapshot` (protocols.py) and an optional previous on
 previous snapshot, lines gain a `+ `/`- ` lead-in for what appeared and disappeared; the
 lead-in occupies the same two columns as the ordinary indent, so a delta never reflows the
 report.
+
+**Report v2** (PHASE1-IMPL §6) adds eight lines for a day that fights: `[threats]`,
+`[buffs]`, `[reflexes]`, `[kit]`, `[corpses]`, `[watchers]`, `[day]`, and hp history plus
+war mode on `[you]`. Every one of them is rendered from an observation key the bridge has
+always sent (patch 8) or from a watcher that read one; none of them is computed advice.
+
+Two of the eight are the report telling the model about the report's own program.
+`[reflexes]` says which reflex is holding the body and what it just did, and `[watchers]`
+says which alarms are standing. Without them, hp jumps 39 -> 118 and the character moves
+three tiles with nothing in the conversation to explain it, and the model narrates a
+progress it did not make (PLAN §3.1-3). Code that acts on the body owes the model the
+same action awareness a tool result gives.
+
+**Size is a stated budget, not an aspiration.** §2.5 costs a day at roughly a thousand
+tokens per tool call, so the caps below are load-bearing and `tests/test_report_v2.py`
+pins the rendered length of a fixture mid-fight at `MAX_COMBAT_REPORT_CHARS`.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..anima2 import cliloc, obsview
+from ..anima2.constants import (
+    ARMOR_GRAPHICS,
+    BANDAGE_GRAPHIC,
+    CORPSE_GRAPHIC,
+    GOLD_GRAPHIC,
+    SWORD_GRAPHICS,
+    SWORD_RANK,
+    WEAPON_LAYER,
+)
 from ..anima2.geometry import chebyshev
 from ..body.protocols import SensedSnapshot
 from . import terrain as terrain_mod
-from .labels import cliloc_name, direction_name, graphic_name, layer_name, notoriety_name
+from .labels import (
+    cliloc_name,
+    direction_name,
+    graphic_name,
+    is_hostile,
+    layer_name,
+    mobile_name,
+    notoriety_label,
+    notoriety_name,
+)
 
 #: §6's list caps. They exist so a bank full of a hundred items cannot push the map and the
 #: journal out of the model's attention; every truncation says how much it hid.
@@ -37,8 +72,31 @@ GROUND_CAP = 10
 CONTAINER_CAP = 12
 JOURNAL_CAP = 12
 ACTION_CAP = 5
+#: §2.5's Phase 1 caps: threats and corpses six each, and three lines of reflex history.
+#: Six is a DISPLAY cap and not a range — `[threats]` lists what is in sight and leaves
+#: "within 6" to `SurviveReflex`, which owns that threshold (§1.2(b): a second copy of a
+#: threshold is the defect, and a report that filtered on 6 would be one).
+THREAT_CAP = 6
+CORPSE_CAP = 6
+REFLEX_RECENT_CAP = 3
+#: How many individual damage amounts `[threats]` spells out before summing the rest.
+DAMAGE_CAP = 6
+#: How far back `[threats]` looks, in observations. `sensed.HP_HISTORY_MAX`'s twenty-five
+#: — the same ten seconds `[you]`'s hp trend covers, so the two lines of the same fight
+#: are talking about the same window and a reader can subtract one from the other.
+DAMAGE_WINDOW = 25
+#: How many alarm lines `[watchers]` may show (§5). Duplicated from
+#: `watchers.REPORT_CAP` rather than imported, so that the renderer stays duck-typed
+#: about its `watchers` argument and `obs/` never depends on `watchers/`.
+WATCHER_CAP = 3
 #: How many "this is gone" lines a section may add. Deltas must not grow the report.
 GONE_CAP = 3
+
+#: The bridge's pump, and therefore what one tick is worth in seconds
+#: (`docs/PLAN.md` §7; `body/loop.py` runs on the same period). Used ONLY to say "over
+#: 10s" instead of "over 25 ticks" on `[you]` — the model reasons about a nine-second
+#: bandage and a two-second swing, so seconds are the unit it needs.
+TICK_SECONDS = 0.4
 
 #: How far a loose item may be and still be listed: `drop_at`/`pick_up` reach 2, so 3 is
 #: one tile of context, not a search radius.
@@ -61,25 +119,87 @@ def whitelisted_obs(obs: Any) -> dict:
     return {key: getattr(obs, key) for key in OBS_KEYS if hasattr(obs, key)}
 
 
+@dataclass(frozen=True)
+class ReflexView:
+    """One reflex, as `[reflexes]` needs it — the shape P1-B and P1-D agreed on (§11).
+
+    Deliberately not the `Reflex` protocol itself. The report must render a reflex that
+    has already LET GO, and a released reflex is not an object the loop is still driving;
+    it is a memory in a ring. So the loop projects both cases into this, and the renderer
+    never touches a live reflex or its thresholds.
+
+    `state` is the reflex's own read-only dict (§3.2 — `SurviveReflex` publishes
+    `{"healing", "fled", "phase", "bandages"}`), rendered as `key value` pairs in
+    insertion order. `summary` is a sentence the reflex wrote about what it did, and it
+    wins over `state` when both are present: "fled 3, healed to 118" reads better than
+    four pairs, and the reflex is the only thing that knows which of its fields mattered.
+    """
+
+    name: str
+    holding: bool = False
+    seconds: float | None = None
+    state: dict = field(default_factory=dict)
+    summary: str = ""
+
+
+@dataclass(frozen=True)
+class DayStatus:
+    """What `[day]` shows (§6). Filled by the day controller, never derived here.
+
+    `banked` is the bank box's gold as an OBSERVATION (`obsview.banked_amount`), which is
+    why showing it is not exposing the judge: the model can see that box by walking to it
+    and opening it, and the verdict is computed on a separate path and cross-checked
+    against a GM read at the end of the day (§8.4). `running_max` is there because a
+    bridge restart can zero a reading that was true.
+    """
+
+    tick: int = 0
+    day_ticks: int = 0
+    deaths: int = 0
+    kills: int = 0
+    banked: int = 0
+    running_max: int | None = None
+
+
 class SituationReport:
     """Renders a `SensedSnapshot` as the block of text every tool result ends with."""
 
     @staticmethod
-    def render(snapshot: SensedSnapshot, *, prev: SensedSnapshot | None = None) -> str:
-        return _Render(snapshot, prev).text()
+    def render(snapshot: SensedSnapshot, *, prev: SensedSnapshot | None = None,
+               watchers: Any = None, day: DayStatus | None = None) -> str:
+        return _Render(snapshot, prev, watchers=watchers, day=day).text()
 
 
-def render(snapshot: SensedSnapshot, *, prev: SensedSnapshot | None = None) -> str:
-    """Module-level alias for `SituationReport.render`."""
-    return SituationReport.render(snapshot, prev=prev)
+def render(snapshot: SensedSnapshot, *, prev: SensedSnapshot | None = None,
+           watchers: Any = None, day: DayStatus | None = None) -> str:
+    """Module-level alias for `SituationReport.render`.
+
+    `watchers` is a `watchers.WatcherBoard` or any iterable of `watchers.Alarm`; `day` is
+    a `DayStatus`. Both are keyword-only and both default to off, and `[watchers]`/`[day]`
+    are the sections that then render nothing at all — they are an account of a RUN, and a
+    PoC episode is not having one.
+
+    The other five v2 sections render unconditionally, which does change the M/S/P report
+    (`tests/snapshots/` was regenerated for it). That is deliberate and it is the smaller
+    risk. §6 forbids REFORMATTING an existing line, and nothing here does: `[you]` and
+    `[nearby mobiles]` gained a suffix and the rest are new lines between old ones. A
+    conditional section would buy an unchanged snapshot at the price of a report whose
+    shape depends on the scenario, and then "the model was not told" and "there was
+    nothing to tell" would look identical in a run log — which is the one confusion this
+    module exists to prevent.
+    """
+    return SituationReport.render(snapshot, prev=prev, watchers=watchers, day=day)
 
 
 class _Render:
     """One render. Holds the derived indexes so each section can stay short."""
 
-    def __init__(self, snap: SensedSnapshot, prev: SensedSnapshot | None):
+    def __init__(self, snap: SensedSnapshot, prev: SensedSnapshot | None, *,
+                 watchers: Any = None, day: DayStatus | None = None):
         self.snap = snap
         self.prev = prev
+        self.day = day
+        self.watchers = watchers
         self.obs = snap.obs
         self.player = getattr(self.obs, "player", None)
         self.items = list(getattr(self.obs, "items", ()) or ())
@@ -99,14 +219,48 @@ class _Render:
         self.prev_mobiles = (
             {m.serial: m for m in getattr(prev.obs, "mobiles", ()) or ()} if prev else {}
         )
+        # --- Phase 1 reads, every one of them defensive -------------------------
+        # `SensedBody` grows four fields for §6 (hp ring, damage ring, death bookkeeping,
+        # the `attacked` set) in P1-B, and this module renders them in P1-D. Absent means
+        # ABSENT: the section that needs a missing field says less, and never guesses.
+        # A report that invented "yours" on a corpse it cannot prove is a report that has
+        # told the model it killed something (§6, nothing may vanish — and nothing may be
+        # made up either).
+        self.damage = _damage_events(snap, self.obs)
+        self.hp_history = tuple(getattr(snap, "hp_history", ()) or ())
+        self.recent_damage = _recent_damage(self.damage, DAMAGE_WINDOW, _now(self.hp_history))
+        self.attacked = _int_set(getattr(snap, "attacked", None))
+        self.reflexes = _reflex_views(getattr(snap, "reflexes", ()) or (),
+                                      day.tick if day else None)
+        self.corpse_of = {
+            c.corpse: c.killed for c in (getattr(self.obs, "corpse_of", ()) or ())
+        }
+        self.corpse_equip = {
+            c.corpse: len(getattr(c, "entries", ()) or ())
+            for c in (getattr(self.obs, "corpse_equip", ()) or ())
+        }
 
     # --- entry point -------------------------------------------------------------
 
     def text(self) -> str:
+        """Every section, in the order a fighter reads them.
+
+        The PoC's twelve sections keep their relative order exactly — a reader who knows
+        where `[bank box]` sits still finds it there — and Phase 1's seven are inserted
+        next to what they qualify: what is hitting you right under `[you]`, what you are
+        carrying right above the backpack that holds it, and the two lines about the
+        harness (`[watchers]`, `[day]`) at the bottom with `[last actions]`, because they
+        are the account of the run rather than of the world.
+        """
         lines: list[str] = []
         lines += self.you()
+        lines += self.threats()
+        lines += self.buffs()
+        lines += self.reflex_lines()
         lines += self.in_hand()
+        lines += self.kit()
         lines += self.nearby_mobiles()
+        lines += self.corpses()
         lines += self.backpack()
         lines += self.worn()
         lines += self.bank_box()
@@ -116,6 +270,8 @@ class _Render:
         lines += self.map_block()
         lines += self.journal()
         lines += self.last_actions()
+        lines += self.watcher_lines()
+        lines += self.day_line()
         return "\n".join(lines)
 
     # --- classification ----------------------------------------------------------
@@ -140,20 +296,268 @@ class _Render:
     # --- sections ----------------------------------------------------------------
 
     def you(self) -> list[str]:
+        """`[you]`, plus §6's two Phase 1 facts: where hp is GOING, and war mode.
+
+        The hp trend is the addition that matters. A single number cannot distinguish 96
+        of 150 on the way down from 96 on the way up, and those call for opposite
+        decisions — the first is a fight to leave, the second is one already survived.
+        `SensedBody.hp_history` is a 25-tick ring, which at the bridge's 400ms pump is the
+        last ten seconds, i.e. roughly one bandage or four creature swings.
+
+        War mode is here because the server only swings while it is on (`lib.rs:670`), so
+        a model whose `attack` "did nothing" has no other way to find out why. `POISONED`
+        and `DEAD` keep the PoC's shouted form rather than §6's `poisoned:no` — a flag
+        that is absent when false costs nothing to read, and one that is always present is
+        one more phrase on every line of a 1200-tick day.
+        """
         p = self.player
         if p is None:
             return ["[you] (no observation yet)"]
         bits = [f"[you] {p.name or '(unnamed)'} ({_hex(p.serial)})", f"hp {p.hits}/{p.hits_max}"]
+        trend = self.hp_trend()
+        if trend:
+            bits[-1] += f" {trend}"
         if p.mana_max:
             bits.append(f"mana {p.mana}/{p.mana_max}")
         bits.append(f"stam {p.stam}/{p.stam_max}")
         bits.append(f"pos ({p.pos.x},{p.pos.y}) facing {direction_name(p.direction)}")
         bits.append(f"weight {p.weight}")
+        bits.append(f"war:{'on' if getattr(self.obs, 'war', False) else 'off'}")
         if p.poisoned:
             bits.append("POISONED")
         if p.dead:
             bits.append("DEAD")
         return ["  ".join(bits)]
+
+    def hp_trend(self) -> str:
+        """`"(-24 over 10s)"` from the hp ring, or `""` when there is nothing to say.
+
+        `SensedBody.hp_history` is `(observes, hits, hits_max)` per observation
+        (`sensed.py:520`), so the span in ticks is the difference of the first field and
+        the seconds follow from the pump. A ring of bare hits is accepted too, for a
+        hand-built snapshot. No change renders nothing at all: `(+0 over 10s)` is a line
+        of report carrying no information, on every report of a quiet day.
+        """
+        ring = self.hp_history
+        if len(ring) < 2 or self.player is None:
+            return ""
+        first, last = ring[0], ring[-1]
+        if isinstance(first, (tuple, list)):
+            span_ticks = int(last[0]) - int(first[0])
+            oldest = int(first[1])
+        else:
+            span_ticks = len(ring) - 1
+            oldest = int(first)
+        delta = int(self.player.hits) - oldest
+        if delta == 0:
+            return ""
+        seconds = max(1, round(span_ticks * TICK_SECONDS))
+        return f"({delta:+d} over {seconds}s)"
+
+    def threats(self) -> list[str]:
+        """`[threats]` — who near you can be attacked, and what the damage ring says.
+
+        **The damage ring does not name attackers, and this line does not pretend it
+        does.** `DamageEvent.serial` is who was HURT (`contract.py::DamageEvent`,
+        `anima_core::World::push_damage`) — a hit you take arrives as your own serial —
+        so §6's example line, which hangs "hit you for 15, 12, 9" off one creature, is not
+        derivable from the observation. Splitting it the way the wire actually splits it
+        loses nothing a decision needs: the total incoming is on the header, each
+        creature's own losses are on its line, and which one is swinging is answerable
+        from `combatant` and from who is standing on the next tile.
+
+        Hostility is `HOSTILE_NOTORIETY` (`skills/combat.py:11`) and nothing else — a
+        label, not a target selection (§1.1). The header says "in sight" rather than
+        §6's "within 6": six tiles is `SurviveReflex`'s `hostile_scan_range`, and a
+        report that filtered on it would be the second copy of a threshold §1.2(b) traces
+        a class of anima2 deaths to. Distance is on every line; the model can count.
+        """
+        hostiles = [m for m in self.mobiles if is_hostile(getattr(m, "notoriety", 0))]
+        taken = tuple(d for d in self.recent_damage if d[2] == self.player_serial)
+        if not hostiles:
+            if not taken:
+                return ["[threats] (none in sight)"]
+            return [f"[threats] (none in sight) — {_damage_phrase(taken)}"]
+        near = sorted(hostiles, key=lambda m: (self.dist(m.pos), m.serial))
+        head = f"[threats] {len(near)} hostile in sight"
+        if taken:
+            head += f" — {_damage_phrase(taken)}"
+        lines = [head]
+        fighting = getattr(self.obs, "combatant", None)
+        for mobile in near[:THREAT_CAP]:
+            bits = [
+                f'{_hex(mobile.serial)} "{mobile_name(mobile, self.snap.names)}"',
+                f"dist {self.dist(mobile.pos)}",
+                _hp_text(mobile),
+                notoriety_label(getattr(mobile, "notoriety", 0)),
+            ]
+            dealt = sum(d[3] for d in self.recent_damage if d[2] == mobile.serial)
+            if mobile.serial == fighting:
+                bits.append("YOU ARE FIGHTING THIS ONE")
+            if dealt:
+                bits.append(f"it has taken {dealt} damage in that time")
+            lines.append("  " + "  ".join(b for b in bits if b))
+        if len(near) > THREAT_CAP:
+            lines.append(f"  (+{len(near) - THREAT_CAP} more)")
+        return lines
+
+    def buffs(self) -> list[str]:
+        """`[buffs]` — the icon bar, which is where poison has a strength and a timer.
+
+        `PlayerView.poisoned` is a boolean and lesser poison and deadly poison are not the
+        same problem, so the bar is the only place the difference is visible (patch 8,
+        `lib.rs::buff_json`).
+        """
+        buffs = list(getattr(self.obs, "buffs", ()) or ())
+        if not buffs:
+            return ["[buffs] (none)"]
+        bits = []
+        for buff in buffs:
+            name = getattr(buff, "name", "") or f"buff {getattr(buff, 'icon', 0)}"
+            dur = getattr(buff, "dur", 0)
+            bits.append(f"{name} ({dur}s left)" if dur else name)
+        return ["[buffs] " + " · ".join(bits)]
+
+    def reflex_lines(self) -> list[str]:
+        """`[reflexes]` — which reflex has the body, and what the last few did (§3.3).
+
+        Rendered only when the loop supplies it, so a PoC episode (no reflexes at all) is
+        unchanged. Two lines at most: who is holding it now, and a recent history capped
+        at three, because the point is to explain hp and position that moved without a
+        tool call — not to keep a log.
+        """
+        if not self.reflexes:
+            return []
+        lines = []
+        holding = [r for r in self.reflexes if r.holding]
+        for view in holding[:1]:
+            when = f", {view.seconds:.0f}s in" if view.seconds is not None else ""
+            lines.append(f"[reflexes] {view.name} HAS THE BODY{when} — {_reflex_detail(view)}")
+        recent = [r for r in self.reflexes if not r.holding][-REFLEX_RECENT_CAP:]
+        if recent:
+            parts = []
+            for view in reversed(recent):
+                ago = f" {_ago(view.seconds)}" if view.seconds is not None else ""
+                parts.append(f"{view.name} released{ago} ({_reflex_detail(view)})")
+            lines.append("[reflexes] recent: " + " · ".join(parts))
+        if not lines:
+            lines.append("[reflexes] none active")
+        return lines
+
+    def kit(self) -> list[str]:
+        """`[kit]` — the four things a warrior is or is not ready with.
+
+        A one-line answer to "am I armed, armoured, supplied and carrying". Every part of
+        it is already somewhere else in the report — the sword is in `[worn]`, the
+        bandages are in `[your backpack]` — and that is exactly why the line exists: a
+        model deciding whether to shop must otherwise reconstruct four facts by scanning
+        two capped lists, and the collapsed backpack of a busy day may not even show the
+        bandage stack. The sword's rank is `constants.SWORD_RANK`, carried across as a
+        TABLE: nothing here says to buy a better one (§1.1).
+        """
+        worn = {i.layer: i for i in self.children.get(self.player_serial, ())}
+        weapon = worn.get(WEAPON_LAYER)
+        if weapon is not None and weapon.graphic in SWORD_GRAPHICS:
+            rank = SWORD_RANK.get(weapon.graphic)
+            rank_txt = f", rank {rank}/{max(SWORD_RANK.values())}" if rank else ""
+            weapon_txt = f"weapon {_hex(weapon.serial)} {graphic_name(weapon.graphic)} (worn{rank_txt})"
+        elif weapon is not None:
+            weapon_txt = f"weapon {_hex(weapon.serial)} {graphic_name(weapon.graphic)} (worn)"
+        else:
+            packed = [i for i in self.children.get(self.pack, ()) if i.graphic in SWORD_GRAPHICS]
+            weapon_txt = (
+                f"weapon {_hex(packed[0].serial)} {graphic_name(packed[0].graphic)}"
+                " IN YOUR PACK, not worn" if packed else "weapon NONE"
+            )
+        armour_worn = sum(1 for i in worn.values() if i.graphic in ARMOR_GRAPHICS)
+        armour_packed = sum(1 for i in self.children.get(self.pack, ())
+                            if i.graphic in ARMOR_GRAPHICS)
+        armour_txt = f"armour {armour_worn}/{len(ARMOR_GRAPHICS)} worn"
+        if armour_packed:
+            armour_txt += f" (+{armour_packed} in pack)"
+        bandages = obsview.pack_amount(self.obs, BANDAGE_GRAPHIC)
+        gold = obsview.pack_amount(self.obs, GOLD_GRAPHIC)
+        return ["[kit] " + " · ".join([
+            weapon_txt, armour_txt, f"bandages {bandages}", f"gold {gold} in pack",
+        ])]
+
+    def corpses(self) -> list[str]:
+        """`[corpses]` — what is lying here, whose it is, and whether it has been opened.
+
+        Ownership is `corpse_of.killed in SensedBody.attacked` (§1.1, `skills/hunt.py`'s
+        `hunt_attacked ∩ corpse_of`), and when the loop has not published an `attacked`
+        set the line says the link and NOT the ownership. That distinction is worth the
+        code: on a shard other people's kills lie around, and "yours" is what the model
+        would loot on.
+
+        "contents not seen yet" is a real state and not an empty corpse: ServUO does not
+        send a container's contents until it is double-clicked (`Corpse.Open`), which the
+        mock reproduces, so a corpse with no children is unopened rather than looted.
+        """
+        corpses = [
+            i for i in self.items
+            if i.graphic == CORPSE_GRAPHIC and self.top_of(i)[1] is None
+        ]
+        if not corpses:
+            return []
+        lines = ["[corpses]"]
+        ordered = sorted(corpses, key=lambda i: (self.dist(i.pos), i.serial))
+        for corpse in ordered[:CORPSE_CAP]:
+            killed = self.corpse_of.get(corpse.serial)
+            if killed is None:
+                whose = "no death link — not something you saw die"
+            elif self.attacked is None:
+                whose = f"the corpse of {_hex(killed)}"
+            elif killed in self.attacked:
+                whose = f"YOURS — you attacked {_hex(killed)}"
+            else:
+                whose = f"the corpse of {_hex(killed)}, which you never attacked"
+            kids = self.children.get(corpse.serial, ())
+            what = (f"{len(kids)} item{'' if len(kids) == 1 else 's'} visible" if kids
+                    else "contents not seen yet (use it to open)")
+            equipped = self.corpse_equip.get(corpse.serial)
+            if equipped:
+                what += f", {equipped} worn at death"
+            lines.append(
+                f"{self.lead(corpse.serial)}{_hex(corpse.serial)}"
+                f"  at ({corpse.pos.x},{corpse.pos.y})  dist {self.dist(corpse.pos)}"
+                f"  — {whose}; {what}"
+            )
+            lines += self.container_lines(corpse.serial, indent=4)
+        if len(ordered) > CORPSE_CAP:
+            lines.append(f"  (+{len(ordered) - CORPSE_CAP} more)")
+        return lines
+
+    def watcher_lines(self) -> list[str]:
+        """`[watchers]` — the alarms standing right now, at most three (§5).
+
+        Takes a `WatcherBoard` or any iterable of `Alarm`. Nothing standing renders
+        nothing: a `[watchers] (none)` on every report of a 1200-tick day would teach the
+        model to skip the line on the one report where it matters.
+        """
+        alarms = _alarms(self.watchers, self.day.tick if self.day else None)
+        if not alarms:
+            return []
+        return [f"[watchers] {a.line()}" for a in alarms]
+
+    def day_line(self) -> list[str]:
+        """`[day]` — the clock and the score, when a day is running.
+
+        `banked` is an observation of the bank box, not the verdict (§6): the verdict is
+        computed on its own path and cross-checked against a GM read (§8.4). `running max`
+        appears only when it disagrees with the current reading, which is what a bridge
+        restart looks like from in here.
+        """
+        day = self.day
+        if day is None:
+            return []
+        banked = f"banked {day.banked}"
+        if day.running_max is not None and day.running_max != day.banked:
+            banked += f" (running max {day.running_max})"
+        return ["[day] " + " · ".join([
+            f"tick {day.tick}/{day.day_ticks}", f"deaths {day.deaths}",
+            f"kills {day.kills}", banked,
+        ])]
 
     def in_hand(self) -> list[str]:
         held = self.snap.held
@@ -170,11 +574,17 @@ class _Render:
         ordered = sorted(self.mobiles, key=lambda m: (self.dist(m.pos), m.serial))
         lines = ["[nearby mobiles]"]
         for mobile in ordered[:MOBILE_CAP]:
-            name = self.snap.names.get(mobile.serial) or mobile.name or "(no name yet — call look)"
+            name = mobile_name(mobile, self.snap.names)
             lead = "+ " if self.prev and mobile.serial not in self.prev_mobiles else "  "
+            # §6 adds hp% here: a creature at 12% and a creature at full are the same
+            # line otherwise, and one of them is a fight nearly over. The notoriety WORD
+            # was already here; `[threats]` carries the byte and the colour for the ones
+            # that can actually be attacked, and repeating that on every banker is noise.
+            hp = _hp_text(mobile)
             lines.append(
                 f'{lead}{_hex(mobile.serial)} "{name}"  at ({mobile.pos.x},{mobile.pos.y})'
                 f"  dist {self.dist(mobile.pos)}  {notoriety_name(mobile.notoriety)}"
+                + (f"  {hp}" if hp else "")
             )
         if len(ordered) > MOBILE_CAP:
             lines.append(f"  (+{len(ordered) - MOBILE_CAP} more)")
@@ -210,7 +620,16 @@ class _Render:
         if serial is None:
             return ["[bank box] not visible"]
         if state.opened_turn is None:
-            return [f"[bank box] {_hex(serial)} visible but never opened (a banker has to open it)"]
+            # §6's v2 row: `closed_reason` may now say `reconnected`, and
+            # `SensedBody.invalidate_after_reconnect` clears `opened_turn` at the same
+            # moment — so without this clause a box the model HAD open would come back
+            # reading "never opened", which is the report telling it something false
+            # about its own history. The reason is appended rather than replacing the
+            # branch, because "a banker has to open it" is still the operative fact.
+            head = f"[bank box] {_hex(serial)} visible but never opened"
+            if state.closed_reason:
+                head += f" since you {state.closed_reason}"
+            return [f"{head} (a banker has to open it)"]
         if state.closed_reason:
             return [
                 f"[bank box] {_hex(serial)} visible but CLOSED since you {state.closed_reason}"
@@ -227,10 +646,20 @@ class _Render:
         return lines
 
     def ground(self) -> list[str]:
+        """Loose items within reach — everything except the corpses, which have a section.
+
+        A corpse is a loose item on the ground and would land here by the container-chain
+        rule, but `[corpses]` renders the same serial with its death link, its ownership
+        and its open/unopened state. Printing it twice is not "nothing vanishes silently",
+        it is the same fact costing the budget twice; the corpse's CONTENTS still render,
+        nested under `[corpses]`, so the chain is unbroken.
+        """
         loose = []
         for item in self.items:
             top, terminal = self.top_of(item)
             if terminal is not None or top.serial != item.serial:
+                continue
+            if item.graphic == CORPSE_GRAPHIC:
                 continue
             if self.dist(item.pos) <= GROUND_RADIUS:
                 loose.append(item)
@@ -410,6 +839,178 @@ class _Render:
         if not actions:
             return None
         return max(0, actions[-1].tool_call_idx - tool_call_idx)
+
+
+def _damage_events(snap: Any, obs: Any) -> tuple[tuple[int, int, int, int], ...]:
+    """The damage ring as `(observes, seq, serial, amount)`, deduped on `seq`.
+
+    Prefers `SensedSnapshot.damage` — `SensedBody`'s ACCUMULATED ring, which survives an
+    event ageing off the wire's own capped buffer — and falls back to
+    `Observation.recent_damage`, which is the whole buffer on every observation and not a
+    delta. Deduping matters in both directions: the wire repeats every event until it
+    ages out, and an accumulator fed two overlapping buffers would hold each one twice.
+    `seq` is monotonic within one bridge process (`lib.rs:604-608`), so first-wins on
+    `seq` is the whole rule; a reconnect restarts the counter and
+    `SensedBody.reset_damage_cursor` restarts the cursor with it (§3.2).
+
+    The fallback events have no observation number, so they come back on tick 0 — which
+    is the honest answer: an observation's own buffer says WHAT happened and not when.
+    """
+    events = getattr(snap, "damage", None) or ()
+    rows = []
+    for event in events:
+        if isinstance(event, (tuple, list)) and len(event) == 4:
+            rows.append((int(event[0]), int(event[1]), int(event[2]), int(event[3])))
+    if not rows:
+        for event in getattr(obs, "recent_damage", ()) or ():
+            rows.append((0, int(getattr(event, "seq", 0)), int(getattr(event, "serial", 0)),
+                         int(getattr(event, "amount", 0))))
+    seen: dict[int, tuple] = {}
+    for row in rows:
+        seen.setdefault(row[1], row)
+    return tuple(seen[k] for k in sorted(seen))
+
+
+def _recent_damage(rows: tuple, window: int, now: int | None) -> tuple:
+    """The trailing `window` observations of `rows`, measured from NOW.
+
+    Measured from the current observation and not from the newest event, which is the
+    difference between "you have taken 68 damage in the last 10s" and the same sentence
+    still being on the report four minutes after the fight ended. `now` comes from the hp
+    ring's own tail (`sensed.py:520` stamps every observation); without it — a
+    hand-built snapshot, or the `obs.recent_damage` fallback, whose events carry no
+    observation number at all — the whole ring is shown, because an observation's own
+    buffer says what happened and not when.
+    """
+    if not rows or now is None:
+        return rows
+    return tuple(r for r in rows if r[0] > now - window)
+
+
+def _now(hp_history: tuple) -> int | None:
+    """The current observation number, off the hp ring's tail. `None` if there is none."""
+    if not hp_history:
+        return None
+    last = hp_history[-1]
+    return int(last[0]) if isinstance(last, (tuple, list)) else None
+
+
+def _damage_phrase(taken: tuple) -> str:
+    """`"you have taken 36 damage in the last 10s: 15, 12, 9"`, newest amounts last."""
+    total = sum(r[3] for r in taken)
+    amounts = [str(r[3]) for r in taken[-DAMAGE_CAP:]]
+    hidden = len(taken) - len(amounts)
+    tail = ", ".join(amounts) + (f" (+{hidden} earlier)" if hidden > 0 else "")
+    seconds = round(DAMAGE_WINDOW * TICK_SECONDS)
+    return f"you have taken {total} damage in the last {seconds}s: {tail}"
+
+
+def _hp_text(mobile: Any) -> str:
+    """`"hp 34/91 (37%)"`. A percentage because a creature's max is not knowable."""
+    hits = getattr(mobile, "hits", 0)
+    hits_max = getattr(mobile, "hits_max", 0)
+    if not hits_max:
+        return ""
+    return f"hp {hits}/{hits_max} ({round(100 * hits / hits_max)}%)"
+
+
+def _int_set(value: Any) -> frozenset[int] | None:
+    """`None` stays `None` — "we have no record" is not the same as "the set is empty"."""
+    if value is None:
+        return None
+    try:
+        return frozenset(int(v) for v in value)
+    except TypeError:
+        return None
+
+
+def _reflex_views(value: Any, ticks: int | None = None) -> tuple[ReflexView, ...]:
+    """`BodyLoop.reflex_state()` -> what `[reflexes]` renders.
+
+    The loop hands over `(holding, {name: state}, history)` (`loop.py::reflex_state`):
+    a dict for whichever reflex has the body, every reflex's own live `state`, and up to
+    three `ReflexEpisode`s that have let go. Projecting all three into one flat list is
+    what lets the renderer stay a renderer — it never asks whether a reflex is still an
+    object the loop is driving, which a released one is not.
+
+    A bare sequence of `ReflexView`s or dicts is accepted too, so a test can render the
+    section without standing up a loop.
+    """
+    if isinstance(value, tuple) and len(value) == 3 and (
+            value[0] is None or isinstance(value[0], dict)):
+        return _from_loop_state(value, ticks)
+    out = []
+    for entry in value:
+        if isinstance(entry, ReflexView):
+            out.append(entry)
+        elif isinstance(entry, dict):
+            out.append(ReflexView(
+                name=str(entry.get("name", "reflex")),
+                holding=bool(entry.get("holding", False)),
+                seconds=entry.get("seconds"),
+                state=dict(entry.get("state") or {}),
+                summary=str(entry.get("summary", "")),
+            ))
+    return tuple(out)
+
+
+def _from_loop_state(state: tuple, ticks: int | None) -> tuple[ReflexView, ...]:
+    holding, states, history = state
+    out = []
+    if holding:
+        name = str(holding.get("name", "reflex"))
+        held = holding.get("ticks")
+        out.append(ReflexView(
+            name=name, holding=True,
+            seconds=None if held is None else held * TICK_SECONDS,
+            state=dict((states or {}).get(name) or {}),
+            summary=str(holding.get("reason", "")),
+        ))
+    for episode in history or ():
+        released = getattr(episode, "released_at", None)
+        ago = None if ticks is None or released is None else (ticks - released) * TICK_SECONDS
+        out.append(ReflexView(
+            name=str(getattr(episode, "name", "reflex")), holding=False, seconds=ago,
+            state={}, summary=str(getattr(episode, "note", "")
+                                  or getattr(episode, "reason", "")),
+        ))
+    return tuple(out)
+
+
+def _reflex_detail(view: ReflexView) -> str:
+    """The reflex's own summary, else its state dict as `key value` pairs."""
+    if view.summary:
+        return view.summary
+    if not view.state:
+        return "no detail"
+    return ", ".join(f"{k} {v}" for k, v in view.state.items())
+
+
+def _ago(seconds: float) -> str:
+    """`40.0` -> `"40s ago"`; past two minutes, minutes — a day is twenty of them."""
+    if seconds >= 120:
+        return f"{seconds / 60:.0f} min ago"
+    return f"{seconds:.0f}s ago"
+
+
+def _alarms(watchers: Any, tick: int | None) -> list:
+    """A `WatcherBoard`, an iterable of `Alarm`, or nothing -> the lines to show.
+
+    A board needs the tick to know which alarms are still inside their window. When the
+    caller renders without a `DayStatus` there is no tick to give it, so we take the
+    newest alarm's own tick — which asks the board "what was standing when you last had
+    something to say", the only honest answer available.
+    """
+    if watchers is None:
+        return []
+    if hasattr(watchers, "alarms") and callable(getattr(watchers, "alarms")):
+        if tick is None:
+            everything = watchers.all_alarms() if hasattr(watchers, "all_alarms") else []
+            if not everything:
+                return []
+            tick = max(a.tick for a in everything)
+        return list(watchers.alarms(tick))
+    return list(watchers)[:WATCHER_CAP]
 
 
 def _hex(serial: int | None) -> str:

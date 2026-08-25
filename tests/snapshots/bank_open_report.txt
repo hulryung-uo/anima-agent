@@ -1,7 +1,10 @@
-[you] Anima (0x00000001)  hp 80/80  stam 40/40  pos (100,100) facing N  weight 0
+[you] Anima (0x00000001)  hp 80/80  stam 40/40  pos (100,100) facing N  weight 0  war:off
+[threats] (none in sight)
+[buffs] (none)
 [in hand] 0x00000800 gold x250 (lifted; drop_into <container> or drop_at x,y)
+[kit] weapon NONE · armour 0/6 worn · bandages 0 · gold 0 in pack
 [nearby mobiles]
-  0x00002001 "Bertram the banker"  at (112,102)  dist 12  invulnerable
+  0x00002001 "Bertram the banker"  at (112,102)  dist 12  invulnerable  hp 100/100 (100%)
 [your backpack 0x00000401] (container, worn on you)
   (empty)
 [worn] (nothing else)
