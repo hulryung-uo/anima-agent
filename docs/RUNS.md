@@ -86,3 +86,99 @@ stop reason · final verdict **and** running-max banked · `bridge_restarts`.
 # Results
 
 *(everything below this line was written after the runs)*
+
+## M — scenario `mock_bank`, 2026-08-25
+
+`claude-opus-5`, `effort=medium`, `max_turns=30`, `wall_s=600`, SDK 0.2.144 / CLI 2.1.239,
+subscription auth (`ANTHROPIC_API_KEY` unset by `scripts/run.py`), vendored anima2
+`d60e251d603e`, `tools_sha 799ee771…`, `system_prompt_sha 8189687b…`.
+
+Run directories are not committed (`.gitignore` excludes `runs/`); the run ids below are
+the local record and every number here comes out of `scripts/classify.py --json`.
+
+| tag | run id | turns | tool calls | wall | stop | verdict | class | checks |
+|---|---|---|---|---|---|---|---|---|
+| m1 | `mock_bank-20260825-181337` | **6** | 5 | 20.0s | done | **PASS** banked 250 / carried 0 | model | none |
+| m2 | `mock_bank-20260825-181404` | **6** | 5 | 20.8s | done | **PASS** banked 250 / carried 0 | model | none |
+| m3 | `mock_bank-20260825-181428` | **6** | 5 | 20.5s | done | **PASS** banked 250 / carried 0 | model | none |
+
+**Pass rule: met.** 3 of 3 reached PASS in 6 turns; the rule asked for 2 of 3 in ≤ 15.
+
+All three took the same five calls:
+
+```
+look()                                        → (report)
+walk_to(x=118, y=104, reach=2)                → arrived: at (116,102), 2 tiles from (118,104)
+                                                 (that tile is occupied by 0x00002001)
+say(text="bank")                              → said "bank". journal: Anima: Bank container has 0 items, 0 stones
+pick_up(serial=0x00000800, amount=null)       → lifted 0x00000800 gold x250 onto your cursor
+drop_into(container=0x00000A01, serial=0x00000800)
+                                              → 0x00000800 gold x250 is now in bank box 0x00000A01
+```
+
+The sixth turn is the model's closing reply; it makes no tool call.
+
+### Classification
+
+`scripts/classify.py` fired **no check** on any run — a–f all silent, so all three are
+model results. Corroborating, from `meta.json`: `permission_denials: []`,
+`init_tools` exactly the 11 `mcp__uo__*`, `mcp_servers: [{"uo", "connected"}]`,
+`hook_events: 5` with `hook_mismatches: []`, `bridge_restarts: 0`, `loop_dead: false`,
+`running_max_banked == banked` (nothing was banked and lost).
+
+`scripts/replay.py --strict-kinds` reproduces all three: same verdict, same
+`outcome_kind` on every call.
+
+**Harness defects found: none.** Nothing was fixed between runs and nothing was re-run.
+
+### Measurements
+
+| | m1 | m2 | m3 |
+|---|---|---|---|
+| input tokens | 12 | 12 | 12 |
+| output tokens | 476 | 471 | 485 |
+| cache read | 24,200 | 27,966 | 28,387 |
+| cache create | 6,715 | 2,904 | 2,495 |
+| cost (USD) | 0.0922 | 0.0558 | 0.0523 |
+
+Per-tool `duration_ms` (m1 / m2 / m3): `look` 77/15/189 · `walk_to` 3507/3507/3303 ·
+`say` 516/469/574 · `pick_up` 287/293/373 · `drop_into` 688/798/764. `walk_to` dominates
+and is almost exactly the mock's own clock: the detour is 16 route steps at the 0.2s
+tick, so ~3.3s is the body walking, not the model thinking.
+
+One `RateLimitEvent` per run, all `{"status": "allowed", "rate_limit_type": "five_hour"}`
+— none throttled.
+
+### What the prediction got wrong, and what that costs
+
+The prediction said 8–14 turns and named the popup route (`popup_request` →
+`popup_select`) as the path. It was 6 turns every time, and **no run used the popup
+route at all**: the model said "bank" to the banker instead, which the shard also
+supports (§7 minor) and which is two calls shorter.
+
+That is a real result — the model found a cheaper route than the one the plan assumed —
+but it has a cost worth stating plainly rather than burying: **the popup machinery got
+zero model coverage in M.** The four-entry menu, the flags fixed at request distance,
+the 12-tile entry range, the stale-menu refusal — every one of the §D16/§D17 traps this
+harness was built around — was exercised only by `tests/test_canned_bank_trip.py` and
+`tests/test_tools_mock.py`, never by a model choosing under uncertainty. Scenario S is
+where that gets tested for real, and if S's banker also answers "bank" then the popup
+path will still be untested by any model. Worth deciding before Day 4 whether S should
+run at a distance where speech does not carry.
+
+The wall detour, by contrast, *was* exercised: every run walked it, and `walk_to` routed
+around x=105 without the model ever issuing a `walk`. The predicted failure ("over-using
+`walk` to feel along the wall") did not happen once.
+
+### Reading notes, not defects
+
+- `pick_up` prints `judge=0/0`: mid-lift the gold is on the cursor, which is in no
+  observation at all (§D3), so `carried` is 0 while the model is holding it. This can
+  never produce a false PASS — `passed` also requires `banked ≥ min_gold` — but a reader
+  skimming the live output should not read that line as gold going missing.
+- The `look` line in the live output shows the report's first line rather than a
+  placeholder, because `look`'s own result text is deliberately empty (its answer *is*
+  the report).
+- The model wrote its closing reply in Korean. `setting_sources=[]` held — the transcript
+  contains no `CLAUDE.md`, no `MEMORY.md` and no language instruction — so this is the
+  model's own choice in free text after the work was done, and it touched no tool call.
