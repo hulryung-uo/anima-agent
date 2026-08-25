@@ -922,8 +922,9 @@ class CombatMockBody(RoutedMockBody):
             self._attacking = None
             self._next_swing = None
         corpse = self._make_corpse(creature.pos, creature.body, creature.serial)
-        self.items[self._next_serial()] = ItemView(
-            serial=self._combat_serial_seq, graphic=GOLD_GRAPHIC,
+        gold_serial = self._next_serial()
+        self.items[gold_serial] = ItemView(
+            serial=gold_serial, graphic=GOLD_GRAPHIC,
             amount=self.rng.randint(creature.gold_lo, creature.gold_hi),
             pos=Position(), container=corpse.serial, layer=0, distance=0)
 

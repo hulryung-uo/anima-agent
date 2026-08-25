@@ -697,3 +697,21 @@ def test_a_whole_death_and_recovery_with_no_tool_at_all():
     assert [c for c in corpses(alive) if c.serial == corpse.serial], (
         "the corpse is still out there — recovering it is a separate errand, and "
         "§1.2(c) is what happens when that is forgotten")
+
+
+def test_every_item_the_mock_stores_is_keyed_by_its_own_serial():
+    """A corpse and the gold inside it must not share a serial.
+
+    `self.items[self._next_serial()] = ItemView(serial=self._combat_serial_seq, ...)`
+    reads the counter on the right-hand side *before* the subscript bumps it, so the
+    gold inherited the corpse's serial while the dict filed it under the next one. A
+    `loot` tool resolving the observed serial then picked up the corpse instead of the
+    coin, and any `body.items[serial]` lookup disagreed with iterating `.values()`.
+    """
+    body = make_combat_world()
+    creature = next(iter(body.creatures.values()))
+    body._kill_creature(creature)
+
+    assert [k for k, item in body.items.items() if k != item.serial] == []
+    observed = [item.serial for item in body.observe().items]
+    assert len(observed) == len(set(observed))
