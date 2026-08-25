@@ -128,25 +128,31 @@ class B1:
         return self.keeper.attach(loop, controller)
 
     def confirm(self, verdict: Any) -> dict:
-        """§8.4's second and third legs: `[Get TotalGold`, then the cross-check.
+        """§8.4's second and third legs: read the gold off ServUO, then cross-check.
 
-        `Mobile.TotalGold` is `GetTotal(TotalType.Gold)` (`Server/Mobile.cs:2484,2541`) —
-        the pack and the bank box summed. The pack half is already known from the
-        observation stream, so `TotalGold - carried` is the box, read off the server from
-        a source the model cannot touch and our own report layer never rendered. When the
-        two disagree the day is classified `transport/fixture` and re-run; it is not
-        counted as a model failure, because two of our own readings disagreeing is a
-        statement about this harness (check (k)).
+        Two properties, neither of which passes through our observation layer, our report
+        or the model: `BankBox.TotalGold` is the box, `TotalGold` is the pack. A
+        disagreement with what `obsview` read makes the day `transport/fixture` and it is
+        re-run — never counted as a model failure, because two of our own readings
+        disagreeing is a statement about this harness (check (k)).
 
-        **Two deviations from §8.4, both measured on 2026-08-25 before the first day.**
+        **Three deviations from §8.4, all measured rather than reasoned.**
+
+        §8.4 says `Mobile.TotalGold` sums the pack and the bank box and derives the box as
+        `TotalGold - carried`. **It does not.** `Mobile.UpdateTotals` skips every item
+        whose `IsVirtualItem` is true (`Server/Mobile.cs:6754-6758`) and `BankBox`
+        returns true for exactly that (`Server/Items/Containers.cs:22`). B1 day 1 ended
+        with 1561 in the box and `[Get TotalGold` answered `0.0`, which fired check (k)
+        against a citation rather than against the run. `BankBox.TotalGold` is the number
+        §8.4 wanted, and ServUO's `[Get` resolves the dotted chain to reach it
+        (`Scripts/Commands/Properties.cs:63`).
 
         It reads *before* the body is closed, not after. A logged-out ServUO character is
-        removed from the world, and `[Get TotalGold` targeted at its serial then answers
-        nothing at all — the probe got `50.0` while logged in and `None` two seconds
-        after the body closed. §8.4's reason for wanting it late was that nothing should
-        be able to move the gold between the two readings, and that still holds here:
-        `ToolRunner.close()` has already refused every tool, and the day's GM is the
-        guarded one that cannot target the character.
+        removed from the world and `[Get` targeted at its serial answers nothing at all —
+        the probe got `50.0` while logged in and `None` two seconds after the body closed.
+        §8.4 wanted it late so that nothing could move the gold between the two readings,
+        and that still holds: `ToolRunner.close()` has already refused every tool, and the
+        day's GM is the guarded one that cannot target the character.
 
         And it reuses the day's own GM session rather than opening a fresh one. Opening
         one costs `GM_RELOGIN_COOLDOWN_S` — fifteen seconds in which a leftover Ettin can
@@ -154,7 +160,7 @@ class B1:
         """
         if self.scene is None:
             return {"read": False, "reason": "nothing was staged"}
-        carried, banked = verdict.carried, verdict.banked
+        carried, banked = int(verdict.carried), int(verdict.banked)
         keeper = self.keeper
         # A second opinion that raises must not destroy the day it was asked about. The
         # failure is recorded as an unreadable second verdict, which check (k) already
@@ -162,32 +168,40 @@ class B1:
         # than by a traceback.
         try:
             if keeper is not None and keeper.gm is not None:
-                total = keeper.gm.get_property_value("TotalGold", self.scene.serial)
-                result = {"total_gold": total, "read": isinstance(total, (int, float)),
-                          "serial": f"0x{self.scene.serial:08X}", "source": "day gm"}
+                result = staging.read_gold(keeper.gm, self.scene.serial)
+                result["source"] = "day gm"
             else:
                 result = staging.confirm_total_gold(
                     self.scene.serial, host=self.host, port=self.port,
                     bridge=self.bridge, run_dir=self.run_dir)
                 result["source"] = "fresh gm"
         except Exception as exc:  # noqa: BLE001 — see above
-            return {"read": False, "total_gold": None, "banked_gm": None,
-                    "banked_obs": int(banked), "carried": int(carried),
+            return {"read": False, "bank_gold": None, "pack_gold": None,
+                    "banked_gm": None, "carried_gm": None,
+                    "banked_obs": banked, "carried_obs": carried,
                     "disagreement": None,
                     "reason": f"{type(exc).__name__}: {exc}"}
-        total = result.get("total_gold")
-        if not isinstance(total, (int, float)):
-            result.update({"banked_gm": None, "carried": carried, "banked_obs": banked,
-                           "disagreement": None,
-                           "reason": "[Get TotalGold returned nothing readable"})
+
+        bank, pack = result.get("bank_gold"), result.get("pack_gold")
+        result.update({"banked_obs": banked, "carried_obs": carried})
+        if not isinstance(bank, (int, float)):
+            result.update({"banked_gm": None, "carried_gm": None, "disagreement": None,
+                           "reason": f"[Get {staging.BANK_GOLD_PROPERTY} returned "
+                                     f"{bank!r}"})
             return result
-        banked_gm = int(total) - int(carried)
+        banked_gm = int(bank)
+        carried_gm = int(pack) if isinstance(pack, (int, float)) else None
+        disagreements = []
+        if banked_gm != banked:
+            disagreements.append(f"box: GM says {banked_gm}, the observation stream "
+                                 f"says {banked}")
+        if carried_gm is not None and carried_gm != carried:
+            disagreements.append(f"pack: GM says {carried_gm}, the observation stream "
+                                 f"says {carried}")
         result.update({
             "banked_gm": banked_gm,
-            "banked_obs": int(banked),
-            "carried": int(carried),
-            "disagreement": None if banked_gm == int(banked) else
-                            f"GM says {banked_gm}, the observation stream says {banked}",
+            "carried_gm": carried_gm,
+            "disagreement": "; ".join(disagreements) or None,
         })
         return result
 

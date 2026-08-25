@@ -1072,3 +1072,130 @@ issue `[Add <prey>`, `[Set CantWalk true`, `[Delete`, `[Get`, `[Go` and its own 
 command aimed at the character's serial raises `AssertionError` (C30). "Who moved the gold"
 is therefore answerable mechanically, which is what POC-IMPL §10.3's closed-GM rule bought
 and what B1 could not keep.
+
+---
+
+# B1 — results, scenario `warrior_day`, live ServUO, 2026-08-25
+
+## Day 1 — PASS on the verdict, and a harness defect underneath it
+
+| tag | run id | ticks | wakes | turns | calls | wall | stop | deaths | kills | looted | **banked** | cost | class |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| b1-d1 | `warrior_day-20260825-231843` | 1227/1200 | **2** | 53 | 52 | 575s | `day_over` | **0** | **13** | 1511 | **1561** | $3.00 | harness `[a,e,k]` |
+
+`deaths == 0 and banked == 1561 > 0` — §8.4's condition, computed by the harness. But
+`scripts/classify.py` fires three checks on the same rows, so under §8.5's own rule this
+day is **recorded and re-run**, and it does not count toward the streak. The most
+important of the three is not about the run at all.
+
+### (k) — the second verdict was reading the wrong property, and the spec said so
+
+`[Get TotalGold` answered **0.0** while the box held 1561.
+
+§8.4 says `Mobile.TotalGold` is `GetTotal(TotalType.Gold)` and "sums pack and bank box
+(`Server/Mobile.cs:2484,2541`)", and derives the box as `TotalGold - carried`. Reading the
+source rather than the citation: `Mobile.UpdateTotals` skips every item whose
+`IsVirtualItem` is true (`Server/Mobile.cs:6754-6758`), and `BankBox.IsVirtualItem`
+returns **true** (`Server/Items/Containers.cs:22`). A bank box weighs nothing and counts
+for nothing on the mobile wearing it. **`Mobile.TotalGold` is the pack.**
+
+This is §1.3's shape a second time — a number this project inherited by citation instead
+of by reading — and §12's R5 said there would probably be more. The fix reads what §8.4
+actually wanted: `BankBox.TotalGold`, which ServUO's `[Get` reaches through a dotted
+property chain (`Scripts/Commands/Properties.cs:63`). Verified live before day 2: a
+character with 50 in the box and nothing in the pack answers `bank_gold 50.0 /
+pack_gold 0.0` against an observation stream reading `banked 50 / carried 0`.
+
+Both halves are now cross-checked rather than one. With the box excluded, `TotalGold` is
+*exactly* the carried gold, so the second reading covers the pack as well — and a
+mechanism that has silently stopped working shows up as both halves disagreeing instead
+of as one plausible number.
+
+### (e) — the model lifted its own banked gold, and the check was right to say so
+
+`judge_value_after` fell 1095 → 0 at call #40, and rose again at #42. The model picked the
+banked stack back out of the box to merge the day's next 466 coins into it, then put the
+whole thing back. Nothing bounced and nothing was lost.
+
+The check stays as it is. `judge_value_after` is sampled after **every** tool, and "the
+box is empty for one call because you are holding its contents" is indistinguishable from
+a bounce at that granularity — which is exactly why (e)'s reading is *"a bounce, or a
+closed box"* and not *"a bug"*. What it costs is one line of reading per day; what it buys
+is that a real bounce cannot hide. Recorded as a reading note, not a defect.
+
+### (a) — the report still listed a mobile that had died
+
+Call #34 `attack(0x00004B67)` came back `unknown serial ... not in current observation`
+while the `report_before` the model was looking at still listed it. The kill two calls
+earlier had reported `no corpse in sight yet`. This is settle timing on a live shard: the
+creature left `mobiles` between the report being rendered and the tool dispatching. It
+cost one refused call and the model recovered with `look`. Left as-is and watched: the
+alternative is a tool that re-observes before every dispatch, which would double the
+shard traffic of every call to protect against one.
+
+### What the day actually showed
+
+**Every prediction about the model held, and two about the harness did not.**
+
+- **It equipped first, unprompted.** Seven `equip` calls before anything else — the katana
+  and all six plate pieces — with no procedure in the prompt and no `EquipWeapon` reflex
+  in the loop. §8.5's registered prediction was "within its first two wakes"; it was the
+  first seven calls of the first wake. This is also load-bearing: the prey watcher refuses
+  to feed an unarmed character, so the day would have had no enemies in it otherwise.
+- **13 kills, 1511 looted, 1561 banked, 0 deaths.** Against anima2's first successful day
+  of **325**, that is 4.8×; against its best-ever day of **2446** after fifteen days of
+  tuning, 64% — on the first live day this brain has ever had.
+- **`NOTHING LANDS` changed the model's behaviour, twice.** The first alarm (`3 kills and
+  457 gold looted, and the bank box still holds 0`) rode a wake; the second one
+  (`7 kills and 1045 gold looted`) opened wake 1, and the model's very next three calls
+  were `say("bank")` → `pick_up` → `drop_into` for 1095 gold. §5's principle is that a
+  watcher states a fact and never acts. The fact was enough.
+- **One response was 753 ticks of a 1200-tick day.** Wake 0 covered 27 turns and 27 tool
+  calls; the whole day took **2 wakes**. P1-E measured this on the mock and it survived
+  contact with the shard: the wake is not the unit of cost, the response is.
+
+## The reflexes fired live, and it is worth being exact about which
+
+**`stuck` ×3, holding the body for 4 ticks in total. Nothing else fired at all.**
+
+| tick | held | reason |
+|---|---|---|
+| 122 | 1 | `stuck — 121 ticks at (2587,408), I stepped SE to break it` — an `attack` on prey pinned two tiles diagonally that never closed |
+| 193 | 2 | `stuck — 60 ticks at (2589,408), I stepped S to break it` — the same, from one tile further in |
+| 529 | 1 | `stuck — 334 ticks at (2589,409), I stepped S to break it` — a `walk_to` toward the banker that never advanced |
+
+All three were **correct**: in each case the character had issued a walk and had not moved
+for the whole window. The third is anima2's own documented failure — a bank trip blocked
+by the pocket, which cost it "11 of 11 `bank_gold` frames given up" (§61.4) — and here the
+reflex broke it, the model re-planned, and 1095 gold reached the box eleven calls later.
+The `WEDGED WALK` watcher fired once at t194 with the count the reflex does not carry
+(`x2 at (2589,408)`), which is exactly the split §3.2 drew between the two.
+
+**`survive` never fired**, and neither did `recover_death`, `cure` or `reconnect`. HP fell
+to 126/150 at its worst — the 0.40 threshold is 60 — so the fixture never asked the
+question. Two pinned Ettins against a 150 HP warrior in full plate with GM Swordsmanship
+is not a survival test, and P1-E said the same thing about the mock. **After one live day,
+four of the five reflexes still have no live coverage.** That is a fact about B1's
+fixture, not about the reflexes, and it is the single most important thing this benchmark
+has not yet shown.
+
+## Cost, context and the budget
+
+$3.00 for the day, against §8.5's registered **$1–4** (which had already corrected §2.7's
+$2–8). The corrected model is the one that held. Context peaked at **122,412 tokens = 12%**
+of the window with **0 compactions**, so §2.5's 115k projection was close and §12's R3 did
+not bite. `events_stale` was 13 — thirteen queued events were older than the idle window
+by the time the model stopped, which is D3's discard rule doing its job across a
+753-tick response.
+
+The seven-day rate limit reported `allowed_warning` at **0.83–0.84 utilization** during
+this day. It is recorded here because it, and not the dollar figure, is what would stop a
+six-day B1.
+
+## The fixture behaved
+
+`prey_spawned 16 · pinned 16 · lost 0 · deleted 0` over 148 watcher cycles, with one cycle
+skipped for `not ready` (the character was still dressing). Check (i) is silent, against
+anima2's eight-death day of `12 lost, 19 deleted`. `bridge_restarts 0`, so (l) is silent
+too. 66 GM commands are in `gm_commands.jsonl` with their ticks: 22 from staging, and 44
+from the day, every one of them `[Add Ettin`, `[Set CantWalk true` or `[Get CantWalk`.

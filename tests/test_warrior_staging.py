@@ -266,3 +266,75 @@ def test_the_shops_are_the_ones_servuo_stocks_unconditionally():
     adds = {role: add for role, add, _ray in staging.SHOPS}
     assert adds == {"weapon": "IronWorker", "healer": "Healer",
                     "banker": "Banker", "armorer": "Blacksmith"}
+
+
+# --- §8.4's second verdict, and the citation it was built on ---------------------------
+
+def test_the_bank_is_read_from_the_box_and_not_from_the_mobile():
+    """`Mobile.TotalGold` is the PACK. The spec said pack + bank; ServUO disagrees.
+
+    `Mobile.UpdateTotals` skips every item whose `IsVirtualItem` is true
+    (`Server/Mobile.cs:6754-6758`) and `BankBox` is exactly that
+    (`Server/Items/Containers.cs:22`). B1 day 1 ended with 1561 in the box and
+    `[Get TotalGold` answered 0.0 — a check (k) fired against a citation. This locks the
+    two property names so the correction cannot quietly regress to the old one.
+    """
+    assert staging.BANK_GOLD_PROPERTY == "BankBox.TotalGold"
+    assert staging.PACK_GOLD_PROPERTY == "TotalGold"
+
+
+class GoldGm(FakeGm):
+    def __init__(self, bank, pack):
+        super().__init__()
+        self.values = {"BankBox.TotalGold": bank, "TotalGold": pack}
+
+    def get_property_value(self, prop, serial, **kw):
+        self.calls.append(("get", prop, serial))
+        return self.values[prop]
+
+
+def _b1(tmp_path, bank, pack):
+    from anima_agent.scenarios import warrior_day
+
+    b1 = warrior_day.B1(run_dir=tmp_path)
+    b1.scene = type("Scene", (), {"serial": PLAYER})()
+    journal = staging.GmJournal(tmp_path / "gm_commands.jsonl")
+    gm = staging.GuardedGm(GoldGm(bank, pack), journal, player_serial=PLAYER)
+    b1.keeper = type("Keeper", (), {"gm": gm})()
+    return b1
+
+
+class FakeVerdict:
+    def __init__(self, banked, carried):
+        self.banked, self.carried = banked, carried
+
+
+def test_two_readings_that_agree_are_not_a_disagreement(tmp_path):
+    out = _b1(tmp_path, 1561, 0).confirm(FakeVerdict(1561, 0))
+    assert out["disagreement"] is None
+    assert (out["banked_gm"], out["carried_gm"]) == (1561, 0)
+
+
+def test_a_box_the_server_does_not_agree_about_is_check_k(tmp_path):
+    out = _b1(tmp_path, 0, 0).confirm(FakeVerdict(1561, 0))
+    assert "box: GM says 0" in out["disagreement"]
+    assert _classify_day({**CLEAN_DAY}, out) == {"k"}
+
+
+def test_the_pack_half_is_cross_checked_too(tmp_path):
+    """With the box excluded, `Mobile.TotalGold` IS the carried gold — so both halves of
+    the verdict get a second source instead of one."""
+    out = _b1(tmp_path, 1561, 99).confirm(FakeVerdict(1561, 0))
+    assert "pack: GM says 99" in out["disagreement"]
+
+
+def test_a_second_opinion_that_raises_never_costs_the_day(tmp_path):
+    b1 = _b1(tmp_path, 0, 0)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("bridge process is not running")
+
+    b1.keeper.gm.get_property_value = boom
+    out = b1.confirm(FakeVerdict(1561, 0))
+    assert out["read"] is False and "bridge process" in out["reason"]
+    assert _classify_day({**CLEAN_DAY}, out) == {"k"}

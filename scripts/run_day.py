@@ -257,10 +257,13 @@ def main(argv: list[str] | None = None) -> int:
         judge2 = run.meta.get("judge2") or {}
         (Path(run.log.run_dir) / "judge2.json").write_text(
             json.dumps(judge2, indent=2), encoding="utf-8")
-        print(f"judge2: [Get TotalGold={judge2.get('total_gold')} → banked_gm="
-              f"{judge2.get('banked_gm')} vs banked_obs={judge2.get('banked_obs')}"
+        print(f"judge2: GM box={judge2.get('banked_gm')} pack={judge2.get('carried_gm')}"
+              f"  vs obs box={judge2.get('banked_obs')} "
+              f"pack={judge2.get('carried_obs')}"
               + (f"  ** DISAGREEMENT: {judge2['disagreement']} **"
-                 if judge2.get("disagreement") else "  (agree)") + ")")
+                 if judge2.get("disagreement")
+                 else ("  (agree)" if judge2.get("read")
+                       else f"  ** UNREADABLE: {judge2.get('reason')} **")))
         prey = {k: v for k, v in run.meta.items() if k.startswith("prey_")}
         if prey:
             print("prey: " + " ".join(f"{k[5:]}={v}" for k, v in sorted(prey.items())

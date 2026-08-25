@@ -774,19 +774,55 @@ class WorldKeeper:
 
 # --- the second, independent verdict (§8.4) ---------------------------------------------
 
+#: §8.4's second reading, corrected. **`Mobile.TotalGold` is the PACK, not pack + bank.**
+#:
+#: PHASE1-IMPL §8.4 says `Mobile.TotalGold` "sums pack and bank box
+#: (`Server/Mobile.cs:2484,2541`)" and derives the box as `TotalGold - carried`. It does
+#: not. `Mobile.UpdateTotals` skips any item whose `IsVirtualItem` is true
+#: (`Server/Mobile.cs:6754-6758`), and `BankBox.IsVirtualItem` returns **true**
+#: (`Server/Items/Containers.cs:22`) — a bank box weighs nothing and counts for nothing
+#: on the mobile that wears it. Measured on B1 day 1: the character ended with 0 carried
+#: and 1561 banked, and `[Get TotalGold` answered **0.0**. Day 1's cross-check therefore
+#: fired check (k) against a spec error rather than against anything the run did.
+#:
+#: This is §1.3's shape a second time — a constant this project inherited by citation
+#: rather than by reading the source — and the fix is the same: read the source. ServUO's
+#: `[Get` resolves a dotted property chain (`Scripts/Commands/Properties.cs:63`), so the
+#: box asks for itself: `Container.TotalGold` over the bank box's own contents.
+BANK_GOLD_PROPERTY = "BankBox.TotalGold"
+#: Read alongside it, and worth its own round trip: with the bank box excluded,
+#: `Mobile.TotalGold` is exactly the carried gold — so the two readings cross-check BOTH
+#: halves of the verdict instead of one, and a mechanism that has silently stopped
+#: working shows up as both halves disagreeing rather than as a plausible number.
+PACK_GOLD_PROPERTY = "TotalGold"
+
+
+def read_gold(gm: Any, serial: int) -> dict:
+    """`[Get BankBox.TotalGold` and `[Get TotalGold` — the box and the pack, from ServUO.
+
+    Neither number passes through our observation layer, our report, or the model, which
+    is the whole point of §8.4: the verdict is taken twice from two sources that share no
+    code, and they have to agree.
+    """
+    banked = gm.get_property_value(BANK_GOLD_PROPERTY, serial)
+    carried = gm.get_property_value(PACK_GOLD_PROPERTY, serial)
+    return {
+        "bank_gold": banked,
+        "pack_gold": carried,
+        "read": isinstance(banked, (int, float)),
+        "serial": f"0x{serial:08X}",
+    }
+
+
 def confirm_total_gold(serial: int, *, host: str = "127.0.0.1", port: int = 2594,
                        bridge: str | None = None,
                        run_dir: str | Path | None = None) -> dict:
-    """§8.4's second reading: `[Get TotalGold` from a fresh GM, after the body is closed.
+    """`read_gold` from a GM session of its own — the fallback when the day's has gone.
 
-    `Mobile.TotalGold` is `GetTotal(TotalType.Gold)` (`Server/Mobile.cs:2484,2541`) — the
-    pack and the bank box summed. The pack half is already known from the observation
-    stream, so `TotalGold - carried` is the box, computed from a source the model cannot
-    touch and our own report layer never rendered.
-
-    **After the body is closed** matters: a logged-in character's bank box is served from
-    the same object either way, but a GM reading a property while the agent is still
-    acting introduces exactly the ambiguity C30 removes.
+    B1 normally reuses the day's guarded GM (`scenarios/warrior_day.py::B1.confirm`),
+    because opening a session costs `GM_RELOGIN_COOLDOWN_S` and a logged-out character
+    cannot be targeted at all. This exists for the paths where there is no day GM to
+    reuse.
     """
     bridge = bridge or str(default_bridge_path())
     login_throttle(GM_RELOGIN_COOLDOWN_S)
@@ -795,9 +831,6 @@ def confirm_total_gold(serial: int, *, host: str = "127.0.0.1", port: int = 2594
     try:
         with GmControl.spawn(host, port, bridge=bridge, stderr=stderr) as gm:
             gm.hide()
-            total = gm.get_property_value("TotalGold", serial)
-            return {"total_gold": total,
-                    "read": isinstance(total, (int, float)),
-                    "serial": f"0x{serial:08X}"}
+            return read_gold(gm, serial)
     finally:
         stderr.close()
