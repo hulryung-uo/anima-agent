@@ -1,0 +1,32 @@
+[you] Anima (0x00000001)  hp 80/80  stam 40/40  pos (100,100) facing N  weight 0
+[in hand] 0x00000800 gold x250 (lifted; drop_into <container> or drop_at x,y)
+[nearby mobiles]
+  0x00002001 "Bertram the banker"  at (112,102)  dist 12  invulnerable
+[your backpack 0x00000401] (container, worn on you)
+  (empty)
+[worn] (nothing else)
+[bank box] 0x00000A01 (container, worn on you) open (0 items), opened 1 action ago, you have not moved since
+  (empty)
+[ground within 3] (none)
+[open ui] popup: 0x00002001 (fetched at dist 12) · target cursor: none · gumps: none
+  [0] Open Paperdoll  [1] Open Bankbox  [2] Buy (disabled)  [3] Sell (disabled)
+[map r=6] (@=you  #=blocked  .=open)
+  .............
+  .............
+  .............
+  .............
+  ...........#.
+  ...........#.
+  ......@....#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+[journal since your last tool result]
+  Anima: Bank container has 0 items, 0 stones
+[last actions]
+  walk_to(112,102) → arrived: at (111,102), 1 tile from (112,102)
+  popup_select(0x2001,1) → selected [1] Open Bankbox on 0x2001. bank box 0x0A01 open (0 items)
+  pick_up(0x800) → lifted 0x00000800 gold x250 onto your cursor

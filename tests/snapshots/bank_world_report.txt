@@ -1,0 +1,26 @@
+[you] Anima (0x00000001)  hp 80/80  stam 40/40  pos (100,100) facing N  weight 0
+[in hand] (nothing)
+[nearby mobiles]
+  0x00002001 "Bertram the banker"  at (118,104)  dist 18  invulnerable
+[your backpack 0x00000401] (container, worn on you)
+  0x00000800 gold x250
+[worn] (nothing else)
+[bank box] not visible
+[ground within 3] (none)
+[open ui] popup: none · target cursor: none · gumps: none
+[map r=6] (@=you  #=blocked  .=open)
+  .............
+  .............
+  .............
+  .............
+  ...........#.
+  ...........#.
+  ......@....#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+  ...........#.
+[journal since your last tool result] (nothing new)
+[last actions] (none yet)
