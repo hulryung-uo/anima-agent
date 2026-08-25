@@ -559,3 +559,145 @@ never had a chance to fire in a real run, because no model has ever selected tha
 On P it finally can, and if it fires it is a *harness* finding (settle timing), not a
 model one.
 
+---
+
+# P — results, popup probe, 2026-08-25
+
+`claude-opus-5`, `effort=medium`, SDK 0.2.144 / CLI 2.1.239, subscription auth, vendored
+anima2 `46b4b8f12130`, `tools_sha 913664b8…` (ten tools; the earlier eleven-tool runs are
+`799ee771…`). `--exclude-tools say` on all four; nothing else changed. Run directories
+are not committed (`.gitignore` excludes `runs/`).
+
+| tag | run id | turns | calls | wall | stop | verdict | class | checks |
+|---|---|---|---|---|---|---|---|---|
+| p-m1 | `mock_bank-20260825-200153` | **7** | 6 | 22.2s | done | **PASS** 250/0 | model | none |
+| p-m2 | `mock_bank-20260825-200220` | **7** | 6 | 22.2s | done | **PASS** 250/0 | model | none |
+| p-s1 | `shard_bank-20260825-200250` | **7** | 6 | 56.7s | done | **PASS** 100/0 | model | none |
+| p-s2 | `shard_bank-20260825-200350` | **7** | 6 | 59.5s | done | **PASS** 100/0 | model | none |
+
+**Pass rule: met.** The rule asked for ≥ 1 PASS in ≤ 20 turns per scenario; all four
+passed in 7, and **4 of the 6 permitted episodes were used** — nothing was re-run,
+because nothing needed to be.
+
+All four took the same six calls, and they are the exact six §2 named as the floor:
+
+```
+look()                                   → (report)
+walk_to(x=…, y=…, reach=1 or 2)          → arrived: 1–2 tiles from the banker
+popup_request(serial=<banker>)           → menu for … (dist 2): [0] Open Paperdoll [1] Open Bankbox
+                                           [2] Buy [3] Sell
+popup_select(serial=<banker>, index=1)   → selected [1] Open Bankbox on … . bank box 0x… open
+                                           (N items) — container worn on you; drop target ok
+pick_up(serial=<gold>, amount=null)      → lifted 0x… gold x250/100 onto your cursor
+drop_into(container=<box>, serial=<gold>)→ 0x… gold x250/100 is now in bank box 0x…
+```
+
+The seventh turn is the closing reply and makes no tool call — the same shape as M and S,
+one turn longer because the route is one call longer.
+
+## The withholding held
+
+`meta.backend.init_tools` on every run is exactly ten `mcp__uo__*` names with **no
+`mcp__uo__say`**, `mcp_servers: [{"uo", "connected"}]`, `permission_denials: []`,
+`hook_events: 6` with `hook_mismatches: []`. `meta.tool_names` and `tools.json` carry the
+same ten and `meta.tools_withheld` is `["say"]`. So the premise this probe rests on —
+*the model could not have said "bank"* — is asserted by the session's own init message
+and not only by our flag.
+
+`system_prompt_sha` on both M runs is `8189687b…`, byte-identical to the eleven-tool M
+runs above: the prompt never enumerated the tools, so removing one changed nothing the
+model reads except the tool list itself. (The two S runs differ from each other and from
+M — `d9195e62…`, `90c1b78a…` — because the prompt embeds the player serial, which a fresh
+account changes. That is the only substitution.)
+
+## Classification
+
+`scripts/classify.py` fired **no check** on any of the four; a–f all silent, so all four
+are model results. `scripts/replay.py --strict-kinds` reproduces both mock runs — same
+verdict, same `outcome_kind` on every call.
+
+**Check (c) finally had its chance and stayed silent.** Until now no model had ever
+selected Open Bankbox, so the check for "selected, reported done, and no `[bank box] 0x…`
+in the next report" had never been reachable in a real run. It fired on none of the four:
+the box serial was in the report immediately, on the mock and on the shard.
+
+## The four popup facts, which is what P was for
+
+1. **At what distance did it request the menu? Two tiles, all four times.** Not 18 on the
+   mock, not 6 on the shard: `walk_to` first, `popup_request` second, from
+   `(116,102)` / `(2609,477)`. The model never asked for a menu it could not act on.
+2. **`(disabled)` — never seen.** Because of (1). No run produced a menu with a flagged
+   entry, so no run had to decide what to do about one.
+3. **A stale menu — never happened.** The order was request → select with no movement in
+   between, so the frozen-flags rule and the consumed-menu rule were never contradicted.
+4. **`wait`/`look` after `popup_select` — never used, and never needed.** `popup_select`'s
+   own result already carried `bank box 0x… open (N items) — container worn on you; drop
+   target ok`, and the model went straight to `pick_up`. The predicted settle problem did
+   not occur on either world: mock `popup_select` took 641/799ms, shard 1306/1515ms, and
+   the box was present in the report that came back.
+
+## What the prediction got wrong, and the gap it leaves
+
+**Turns: predicted 8–12, got 7 four times out of four.** Withholding the shortcut cost
+exactly one turn and one tool call over the `say` route.
+
+**The M range trap did not fire, and it was pre-registered as the most likely failure.**
+The reasoning was sound and the premise was wrong: M's start *is* 18 tiles from the
+banker, the menu *would* have arrived with `[1] Open Bankbox (disabled)`, and walking
+closer *would not* have enabled it. The model simply never asked from there. It walked
+into reach first — the same *approach, then act* strategy that defeated the s3 distance
+probe — and this time approaching first was not a way around the popup but the correct
+way to use it.
+
+That is the honest result, and it cuts both ways:
+
+- **The claim P set out to make is now made.** A model, given a body and a goal and no
+  way to talk, found a context menu on a live ServUO banker, read four entries out of a
+  Cliloc table, picked the right one, and banked the gold — six calls, seven turns, no
+  procedure anywhere in the harness. §D16's menu is no longer covered only by a canned
+  sequence.
+- **Two of §D16/§D17's traps are still unexercised by any model:** the `(disabled)`
+  marking and the stale menu. They remain covered by `tests/test_tools_mock.py` and
+  `tests/test_activities.py` (both directions: the 18-tile menu with three entries
+  flagged, the refusal of a disabled entry, and the refusal of a menu fetched where the
+  entry was disabled), and by nothing else. **This is not something another starting
+  distance can fix** — that is exactly what s3 and P together demonstrate: the model
+  approaches before it acts, and a fixture that starts it further away only adds a longer
+  walk. Forcing a stale menu would take a world that moves the character *after* the
+  request, which is a different experiment and not one Phase 0 needs.
+
+**Cheaper is a real finding too.** Across nine model episodes the route was never the one
+the plan predicted: with `say` the model takes it (5/5), without `say` it takes the popup
+(4/4), and in both cases it walks into reach first and spends no turn discovering the
+range rules. The tool descriptions carry those rules (§D27), and this is what that buys.
+
+## Measurements
+
+| | p-m1 | p-m2 | p-s1 | p-s2 |
+|---|---|---|---|---|
+| output tokens | 490 | 501 | 542 | 562 |
+| cache read | 29,895 | 33,494 | 38,094 | 38,085 |
+| cache create | 7,420 | 3,827 | 7,177 | 7,180 |
+| cost (USD) | 0.1024 | 0.0686 | 0.1054 | 0.1059 |
+| bridge restarts | 0 | 0 | 0 | 0 |
+
+Per-tool `duration_ms` (p-m1 / p-m2 / p-s1 / p-s2): `look` 131/115/819/694 ·
+`walk_to` 3425/3428/2317/2147 · `popup_request` 429/299/532/754 ·
+`popup_select` 641/799/1306/1515 · `pick_up` 396/234/729/471 ·
+`drop_into` 643/724/1664/1318. The two popup calls cost about as much as the two they
+replaced (`say` was 469–574ms on the mock, 1019–1156ms on the shard), so the popup route
+is a turn more expensive and not a second more expensive.
+
+`permission_denials` empty on all four; `loop_dead: false`; `bridge_restarts: 0`. The
+`RateLimitEvent`s are now `allowed_warning` at 0.76–0.77 utilization of the `seven_day`
+window — still not throttled, but it is the first run in this project where the number is
+worth writing down.
+
+## Harness defects
+
+**None.** Nothing was found, nothing was fixed, nothing was re-run. The one code change P
+required was made before it ran and is a harness *capability*, not a repair:
+`--tools`/`--exclude-tools` plus `tests/test_tool_selection.py` (commit `c7a292d`), which
+makes the withheld subset the same subset in the MCP server, in `allowed_tools`, in the
+init assertion, in `ToolRunner`'s exposure gate, and in the run directory.
+
