@@ -3,6 +3,7 @@
 
     python scripts/run_day.py --scenario mock_day --day-ticks 200 --tag d-m1
     python scripts/run_day.py --day-ticks 1200 --idle-wake-ticks 112 --max-cost-usd 10
+    python scripts/run_day.py --scenario warrior_day --tag b1-d1        # B1, live shard
 
 `scripts/run.py` prints one line per tool call because an episode is six of them. A day
 is two hundred, and the line that actually explains a day is the WAKE: what woke the
@@ -33,29 +34,51 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, not an installed entry po
 
 from anima_agent.controller import day as day_mod  # noqa: E402
 from anima_agent.controller.episode import WatchingLogger  # noqa: E402
-from anima_agent.scenarios import mock_day  # noqa: E402
+from anima_agent.scenarios import mock_day, warrior_day  # noqa: E402
 from anima_agent.tools.v1 import TOOLS_V1  # noqa: E402
 
-SCENARIO_NAMES = ("mock_day",)
+SCENARIO_NAMES = ("mock_day", "warrior_day")
 
 #: How much of a tool result to show on one line. The whole thing is in the log.
 LINE_WIDTH = 88
 
 
-def build_scenario(name: str, args):
-    """The scenario with this run's budgets in it, so `meta.json` says which day it was."""
-    if name != "mock_day":
-        raise SystemExit(f"unknown scenario {name!r} (have: {', '.join(SCENARIO_NAMES)})")
-    scenario = mock_day.scenario(
-        day_ticks=args.day_ticks,
-        ettins=args.ettins,
-        prey_gap=args.prey_gap,
-        bandages=args.bandages,
-        seed=args.seed,
-        wall_s=args.wall_s,
-        max_turns=args.max_turns,
-    )
-    return dataclasses.replace(scenario, tick_s=args.tick_s)
+def build_scenario(name: str, args, run_dir):
+    """The scenario with this run's budgets in it, so `meta.json` says which day it was.
+
+    Returns `(scenario, b1)`. `b1` is `None` for the mock: scenario D needs nothing after
+    it is built, while B1 owns a shard, a GM session and a second verdict and therefore
+    has to survive the run (see `scenarios/warrior_day.py`).
+    """
+    if name == "mock_day":
+        scenario = mock_day.scenario(
+            day_ticks=args.day_ticks,
+            ettins=args.ettins,
+            prey_gap=args.prey_gap,
+            bandages=args.bandages,
+            seed=args.seed,
+            wall_s=args.wall_s,
+            max_turns=args.max_turns,
+        )
+        return dataclasses.replace(scenario, tick_s=args.tick_s), None
+    if name == "warrior_day":
+        # The tick clock, the pump and the wall clock all default to B1's own numbers
+        # rather than the mock's, so `--scenario warrior_day` with no other flag is the
+        # benchmark as §8 specifies it and not a rehearsal that happens to be live.
+        b1 = warrior_day.B1(
+            run_dir=run_dir,
+            host=args.host, port=args.port, bridge=args.cli_path_bridge,
+            data_dir=args.data_dir,
+            day_ticks=args.day_ticks if args.day_ticks_set else warrior_day.DAY_TICKS,
+            tick_s=args.tick_s if args.tick_s_set else warrior_day.TICK_S,
+            wall_s=args.wall_s if args.wall_s_set else warrior_day.WALL_S,
+            max_turns=args.max_turns,
+            bandages=args.bandages,
+            prey_target=args.prey_target,
+            prey_cycle_s=args.prey_cycle_s,
+        )
+        return b1.scenario, b1
+    raise SystemExit(f"unknown scenario {name!r} (have: {', '.join(SCENARIO_NAMES)})")
 
 
 def build_backend(args):
@@ -146,14 +169,37 @@ def main(argv: list[str] | None = None) -> int:
     world.add_argument("--prey-gap", type=int, default=4)
     world.add_argument("--bandages", type=int, default=100)
     world.add_argument("--seed", type=int, default=20260825)
+    shard = parser.add_argument_group("B1 only — the live shard (§8)")
+    shard.add_argument("--host", default="127.0.0.1")
+    shard.add_argument("--port", type=int, default=2594)
+    shard.add_argument("--bridge", dest="cli_path_bridge", default=None,
+                       help="the anima-client binary; defaults to the built debug one")
+    shard.add_argument("--data-dir", default=None, help="the shard's own .mul/.uop files")
+    shard.add_argument("--prey-target", type=int, default=None,
+                       help="how many live hostiles the pocket is kept stocked with (§8.2)")
+    shard.add_argument("--prey-cycle-s", type=float, default=None,
+                       help="the prey watcher's beat (§8.2)")
     args = parser.parse_args(argv)
+
+    # Which day-shaped flags the CALLER actually chose. The mock's defaults and B1's are
+    # different numbers for the same knob (200 vs 1200 ticks, 0.2 vs 0.4 seconds), so a
+    # default silently applied across scenarios would run the benchmark at the
+    # rehearsal's clock and nothing in `meta.json` would say so.
+    chosen = set(argv if argv is not None else sys.argv[1:])
+    args.day_ticks_set = any(f.startswith("--day-ticks") for f in chosen)
+    args.tick_s_set = any(f.startswith("--tick-s") for f in chosen)
+    args.wall_s_set = any(f.startswith("--wall-s") for f in chosen)
+    if args.prey_target is None:
+        args.prey_target = warrior_day.staging.PREY_TARGET
+    if args.prey_cycle_s is None:
+        args.prey_cycle_s = warrior_day.staging.PREY_CYCLE_S
 
     # An inherited API key would silently switch billing away from the subscription
     # this project measured its costs on (§9.3).
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
     log = WatchingLogger.create(args.runs_root, args.scenario)
-    scenario = build_scenario(args.scenario, args)
+    scenario, b1 = build_scenario(args.scenario, args, log.run_dir)
     backend = build_backend(args)
     Narrating.quiet = args.quiet
 
@@ -168,7 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     run = day_mod.run(scenario, backend, log=log, tools=TOOLS_V1, tag=args.tag,
                       idle_wake_ticks=args.idle_wake_ticks,
                       controller_cls=Narrating,
-                      on_tool_call=make_printer(args.quiet))
+                      on_tool_call=make_printer(args.quiet),
+                      reflexes=None if b1 is None else b1.reflexes,
+                      attach=None if b1 is None else b1.attach,
+                      confirm=None if b1 is None else b1.confirm)
     wall = time.time() - t0
 
     verdict, result, day = run.verdict, run.result, run.day
@@ -200,6 +249,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"watchers: {len(alarms)} alarm(s)")
         for entry in alarms[:10]:
             print(f"  t{entry['tick']} {entry['line']}")
+    if b1 is not None:
+        # §8.4's second and third legs. `day_mod.run` took the reading itself — it is the
+        # only place that still has the body logged in and the day's GM open — and put it
+        # in `meta.json`; this writes the same dict out beside it so a reader (and
+        # `scripts/classify.py`) can find it without parsing the whole record.
+        judge2 = run.meta.get("judge2") or {}
+        (Path(run.log.run_dir) / "judge2.json").write_text(
+            json.dumps(judge2, indent=2), encoding="utf-8")
+        print(f"judge2: [Get TotalGold={judge2.get('total_gold')} → banked_gm="
+              f"{judge2.get('banked_gm')} vs banked_obs={judge2.get('banked_obs')}"
+              + (f"  ** DISAGREEMENT: {judge2['disagreement']} **"
+                 if judge2.get("disagreement") else "  (agree)") + ")")
+        prey = {k: v for k, v in run.meta.items() if k.startswith("prey_")}
+        if prey:
+            print("prey: " + " ".join(f"{k[5:]}={v}" for k, v in sorted(prey.items())
+                                      if k != "prey_errors"))
+        for err in run.meta.get("prey_errors") or []:
+            print(f"  ! prey watcher: {err}")
+        print(f"gm commands: {run.meta.get('gm_commands')} "
+              f"(gm_commands.jsonl — every one, with its tick)")
     if day.get("events_dropped"):
         print(f"events_dropped: {day['events_dropped']}  (a subscriber fell behind)")
     limits = (result.backend or {}).get("rate_limit_events") or []

@@ -22,6 +22,18 @@ contradictions with a literal check each. A refusal that says the cursor is empt
 the report says it holds gold is a disagreement between two parts of this harness, and
 no amount of reading the transcript would establish that faster.
 
+PHASE1-IMPL §8.5 adds six more for a DAY, and they read `meta.json` rather than the tool
+rows because none of them is about a tool call:
+
+    (g) a reflex fired and the character died anyway -> L0 budget/priority. PLAN §9
+        registered this branch in advance: fix the reflex, do not touch the prompt
+    (h) nothing fired and the character died -> observation or threshold; if `hp_frac`
+        never crossed 0.40 the fixture hits harder than the reflex was built for
+    (i) prey_lost or prey_deleted > 0 -> fixture; anima2's eight-death day was this shape
+    (j) stop == "budget" -> cost, not a model result: the day did not finish
+    (k) the two verdicts of §8.4 disagree -> transport/fixture
+    (l) bridge_restarts > 0 -> transport; read together with (e) if the value fell
+
     python scripts/classify.py runs/mock_bank-20260825-141203
     python scripts/classify.py runs/*/ --json
 """
@@ -52,7 +64,19 @@ CATEGORIES = {
     "d": "schema — the tool input was rejected before it reached the body",
     "e": "bounce/transport — the banked amount went up and came back down",
     "f": "fixture — a report carried an unresolved #cliloc label",
+    "g": "L0 — a reflex fired and the character died anyway (fix the reflex, not the prompt)",
+    "h": "observation/threshold — the character died and no protective reflex ever fired",
+    "i": "fixture — the prey spawner lost or deleted a creature",
+    "j": "cost — the day stopped on the budget, so it did not finish",
+    "k": "transport/fixture — §8.4's two verdicts disagree",
+    "l": "transport — the bridge restarted during the day",
 }
+
+#: (g)/(h): the reflexes whose job is to keep the character alive. `recover_death` and
+#: `reconnect` are excluded on purpose — one of them fires *because* of a death and the
+#: other because the socket dropped, so counting either would make (g) fire on every
+#: death by construction and (h) unable to fire at all.
+PROTECTIVE_REFLEXES = ("survive", "cure", "stuck")
 
 
 @dataclass
@@ -88,12 +112,23 @@ class Classification:
         return "harness" if self.findings else "model"
 
     def summary(self) -> str:
-        passed = (self.meta.get("verdict") or {}).get("passed")
+        verdict = self.meta.get("verdict") or {}
+        day = self.meta.get("day") or {}
+        # A day is scored by §8.4's condition, an episode by the PoC's. Printing the
+        # wrong one would be the third place in this project where a mock and a live run
+        # were read by different rules (§D7).
+        passed = verdict["b1_passed"] if "b1_passed" in verdict else verdict.get("passed")
         head = (f"{self.run_id}: {self.calls} calls, turns={self.meta.get('turns')}, "
                 f"stop={self.meta.get('stop')}, verdict="
                 f"{'PASS' if passed else 'FAIL'} -> {self.verdict_class}")
         if self.checks_hit:
             head += f" [{','.join(self.checks_hit)}]"
+        if day:
+            head += (f"\n  day: banked {verdict.get('banked')} "
+                     f"(max {verdict.get('running_max_banked')}) "
+                     f"deaths {day.get('deaths')} kills {day.get('kills')} "
+                     f"ticks {day.get('ticks')}/{day.get('day_ticks')} "
+                     f"wakes {day.get('wakes')} ${day.get('spent_usd')}")
         return "\n".join([head] + [str(f) for f in self.findings])
 
     def to_dict(self) -> dict:
@@ -231,6 +266,69 @@ def classify_rows(rows: list[dict], meta: dict | None = None) -> list[Finding]:
     return findings
 
 
+# --- (g)-(l): the day's checks, read off `meta.json` (§8.5) ----------------------------
+
+def classify_day(meta: dict, judge2: dict | None = None) -> list[Finding]:
+    """§8.5's six. None of them is about a tool call, so none of them reads a row.
+
+    They are separate from `classify_rows` for a reason worth stating: (a)-(f) ask what
+    happened inside one call and could in principle be argued from a transcript; these
+    ask what happened to the *day*, and the answer is a number the harness wrote down
+    while nobody was reading. A day is classified by both.
+    """
+    findings: list[Finding] = []
+    day = meta.get("day") or {}
+    if not day and not judge2:
+        return findings  # an episode, not a day
+
+    deaths = int(day.get("deaths") or 0)
+    fired = day.get("reflex_fired") or {}
+    protective = {name: int(n) for name, n in fired.items()
+                  if name in PROTECTIVE_REFLEXES and n}
+
+    # (g)/(h) are the two halves of one question and they are mutually exclusive by
+    # construction, which is what makes "which one fired" the finding rather than an
+    # interpretation of it.
+    if deaths and protective:
+        findings.append(Finding("g", None, None,
+                                f"{deaths} death(s) with "
+                                + ", ".join(f"{k} x{v}" for k, v in sorted(protective.items()))
+                                + " — §8.5's registered branch: fix L0, not the prompt"))
+    elif deaths:
+        findings.append(Finding("h", None, None,
+                                f"{deaths} death(s) and no protective reflex fired "
+                                f"(fired: {sorted(fired) or 'nothing'}) — observation or "
+                                f"threshold, or a fixture that hits harder than 0.40 allows"))
+
+    lost = int(meta.get("prey_lost") or day.get("prey_lost") or 0)
+    deleted = int(meta.get("prey_deleted") or day.get("prey_deleted") or 0)
+    if lost or deleted:
+        findings.append(Finding("i", None, None,
+                                f"prey: {lost} lost, {deleted} deleted — a roamer the "
+                                f"spawner could not pin (village.py:3323-3364)"))
+
+    if meta.get("stop") == "budget":
+        findings.append(Finding("j", None, None,
+                                f"the day stopped on the budget at "
+                                f"${day.get('spent_usd')} of "
+                                f"{day.get('cost_thresholds')} — it did not finish"))
+
+    if judge2:
+        if judge2.get("disagreement"):
+            findings.append(Finding("k", None, None, str(judge2["disagreement"])))
+        elif judge2.get("read") is False:
+            findings.append(Finding("k", None, None,
+                                    f"the second verdict could not be read: "
+                                    f"{judge2.get('reason')}"))
+
+    restarts = int(meta.get("bridge_restarts") or 0)
+    if restarts:
+        findings.append(Finding("l", None, None,
+                                f"{restarts} bridge restart(s) — read with (e) if the "
+                                f"banked value fell"))
+    return findings
+
+
 def classify_run(run_dir: str | Path) -> Classification:
     run_dir = Path(run_dir)
     rows = []
@@ -242,8 +340,16 @@ def classify_run(run_dir: str | Path) -> Classification:
     meta_path = run_dir / "meta.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    return Classification(run_id=run_dir.name, calls=len(rows),
-                          findings=classify_rows(rows, meta), meta=meta)
+    # `meta.json` first: `controller.day.run` writes the reading itself, and the
+    # standalone file is a copy `scripts/run_day.py` leaves for a human. One of the two
+    # is the record and it is the one the harness wrote.
+    judge2 = meta.get("judge2")
+    judge2_path = run_dir / "judge2.json"
+    if judge2 is None and judge2_path.exists():
+        judge2 = json.loads(judge2_path.read_text(encoding="utf-8")) or None
+    findings = classify_rows(rows, meta) + classify_day(meta, judge2)
+    return Classification(run_id=run_dir.name, calls=len(rows), findings=findings,
+                          meta=meta)
 
 
 def main(argv: list[str] | None = None) -> int:

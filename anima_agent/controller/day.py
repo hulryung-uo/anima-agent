@@ -899,6 +899,8 @@ def run(
     reflexes: Any = None,
     idle_wake_ticks: int = IDLE_WAKE_TICKS,
     controller_cls: Any = None,
+    attach: Any = None,
+    confirm: Any = None,
 ) -> DayRun:
     """Stage a world, live a day in it, and write down what it cost (§2, §8.3).
 
@@ -921,6 +923,25 @@ def run(
     line per wake, and a wake is what the controller RETURNS rather than something it
     emits, so the only place to see one is inside. A second reader reconstructing wakes
     from `day.jsonl` could disagree with the file it was reading.
+
+    Two seams exist for B1 and are inert for a mock day:
+
+    - **`reflexes` may be a callable.** `RecoverDeathReflex` needs the healer's tile and
+      nobody knows it until staging has run (§3.2), so the list has to be built after
+      `make_body` rather than at the call site.
+    - **`attach(loop, controller)`** runs once the day's clock has started and returns
+      something with `close() -> dict`. It is how §8.2's prey watcher gets the running
+      loop without a second `observe()` (C11), and its dict is merged into `meta.json`.
+      It is closed on every exit path, before the loop is stopped, so a GM session never
+      outlives the day that opened it.
+    - **`confirm(verdict) -> dict`** is §8.4's second, independent reading, and it runs
+      after the grace window and the verdict but **before** anything is closed. §8.4 asks
+      for it after the body is closed; measured 2026-08-25, that is not implementable on
+      this shard — a logged-out ServUO character leaves the world, and `[Get TotalGold`
+      targeted at its serial answers nothing at all. So it runs one moment earlier, with
+      the body still logged in and every tool already refused by `ToolRunner.close()`,
+      which buys the same guarantee for the same reason: nothing but the world can move
+      the gold between the two readings.
     """
     from ..body.loop import BodyLoop as _BodyLoop
     from ..body.reflexes import default_reflexes
@@ -981,8 +1002,11 @@ def run(
     meta.update(staged)
 
     sensed = SensedBody(body, tick_s=scenario.tick_s)
-    loop = _BodyLoop(sensed, tick_s=scenario.tick_s,
-                     reflexes=default_reflexes() if reflexes is None else list(reflexes))
+    if reflexes is None:
+        built = default_reflexes()
+    else:
+        built = list(reflexes() if callable(reflexes) else reflexes)
+    loop = _BodyLoop(sensed, tick_s=scenario.tick_s, reflexes=built)
     controller = (controller_cls or DayController)(
         loop, goal=scenario.goal, judge=scenario.verdict, log=log,
         day_ticks=day_ticks, wall_s=scenario.wall_s,
@@ -1019,12 +1043,26 @@ def run(
         runner = ToolRunner(loop, tools, log, scenario.verdict, controller.report_fn)
         runner.set_exposed([s.name for s in tools])
         controller.start()
-        result = backend.run_day(system=system, goal=scenario.goal, tools=tools,
-                                 runner=runner, day=controller,
-                                 max_turns=scenario.max_turns, log=log)
-        waited = controller.wait_out_reflex()
-        meta["grace_ticks_waited"] = waited
-        verdict = scenario.verdict(loop.snapshot().obs)
+        attached = None if attach is None else attach(loop, controller)
+        try:
+            result = backend.run_day(system=system, goal=scenario.goal, tools=tools,
+                                     runner=runner, day=controller,
+                                     max_turns=scenario.max_turns, log=log)
+            waited = controller.wait_out_reflex()
+            meta["grace_ticks_waited"] = waited
+            verdict = scenario.verdict(loop.snapshot().obs)
+            if confirm is not None:
+                # Still inside the `try`: the second reading needs the body logged in and
+                # the day's own GM session, and both are closed by the `finally` below.
+                # A second opinion is never allowed to cost the day it was asked about.
+                try:
+                    meta["judge2"] = confirm(verdict)
+                except Exception as exc:  # noqa: BLE001
+                    meta["judge2"] = {"read": False,
+                                      "reason": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if attached is not None:
+                meta.update(attached.close())
         if loop.dead and result.stop in ("done", "day_over"):
             result.stop = "body_error"
         return _finish_day(loop, controller, log, meta, started, body=body,
