@@ -56,10 +56,16 @@ def build_scenario(name: str, args, run_dir=None) -> Scenario:
     import dataclasses
 
     if name == "shard_bank":
+        extra = {}
+        if args.start_x is not None and args.start_y is not None:
+            # Moving the start tile changes what the episode is a test OF — at more
+            # than twelve tiles the banker stops answering speech — so it is an
+            # argument rather than a default, and the run record carries it.
+            extra["start"] = (args.start_x, args.start_y)
         scenario = shard_bank.scenario(
             run_dir=run_dir, host=args.host, port=args.port,
             bridge=args.bridge, data_dir=args.data_dir,
-            gold=args.gold, suffix=args.suffix)
+            gold=args.gold, suffix=args.suffix, **extra)
     else:
         scenario = MOCK_BANK
     changes = {}
@@ -122,6 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     live.add_argument("--data-dir", default=None, help="UO client data (map/speech/cliloc)")
     live.add_argument("--gold", type=int, default=100, help="what the GM stages")
     live.add_argument("--suffix", default=None, help="account-name suffix; default is fresh")
+    live.add_argument("--start-x", type=int, default=None,
+                      help="stage the character here instead of the calibrated tile")
+    live.add_argument("--start-y", type=int, default=None)
     args = parser.parse_args(argv)
 
     # An inherited API key would silently switch billing away from the subscription

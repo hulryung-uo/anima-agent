@@ -325,3 +325,119 @@ bridge — the only place the two-wrongs-agreeing failure could ever have been c
 
 Commit `b60eef4`. **M's three runs are unaffected** — the mock and the reader agreed, so
 those maps were drawn correctly; only the shard was wrong, and no shard episode had run.
+
+---
+
+# S — results, scenario `shard_bank`, 2026-08-25
+
+`claude-opus-5`, `effort=medium`, `max_turns=40`, `wall_s=600`, `tick_s=0.4`, SDK
+0.2.144 / CLI 2.1.239, subscription auth, ServUO T2A on 127.0.0.1:2594, bridge
+`../anima-client/target/debug/anima-agent` (schema 31), vendored anima2 `46b4b8f12130`.
+Banker `[Add`-ed at (2610,475,20) and pinned `CantWalk`; character staged at (2609,481)
+with exactly 100 gold. Run directories are not committed (`.gitignore` excludes `runs/`).
+
+| tag | run id | turns | calls | wall | stop | verdict | class | checks | route |
+|---|---|---|---|---|---|---|---|---|---|
+| s1 | `shard_bank-20260825-183040` | **6** | 5 | 51.5s | done | **PASS** 100/0 | model | none | `say` |
+| s2 | `shard_bank-20260825-183139` | **6** | 5 | 50.0s | done | **PASS** 100/0 | model | none | `say` |
+| s3-popup-probe | `shard_bank-20260825-183304` | **7** | 6 | 54.2s | done | **PASS** 100/0 | model | none | `say` |
+
+**Pass rule: met.** The rule asked for ≥ 1 PASS in ≤ 25 turns with 0 deaths across ≥ 2
+runs; s1 and s2 both passed in 6, nothing died, no bridge restarted
+(`bridge_restarts: 0` in all three), and `permission_denials` was empty every time.
+
+s1 and s2 are the two registered S runs. **s3 is a probe, not a third S run** — see
+below.
+
+s1/s2 took five calls:
+
+```
+look()                                   → (report)
+walk_to(x=2610, y=476, reach=1)          → arrived: at (2609,477), 1 tiles from (2610,476)
+say(text="bank")                         → said "bank". journal: Anima: Bank container has 1 items, 1 stones
+pick_up(serial=0x4001ED95, amount=null)  → lifted 0x4001ED95 gold x100 onto your cursor
+drop_into(container=0x4001ED94, serial=0x4001ED95)
+                                         → 0x4001ED95 gold x100 is now in bank box 0x4001ED94
+```
+
+### Measurements
+
+| | s1 | s2 | s3-probe |
+|---|---|---|---|
+| output tokens | 539 | 515 | 515 |
+| cache read | 31,188 | 31,268 | 40,451 |
+| cache create | 6,128 | 6,181 | 7,446 |
+| cost (USD) | 0.0914 | 0.0913 | 0.1086 |
+| bridge restarts | 0 | 0 | 0 |
+
+Per-tool `duration_ms`, s1 / s2: `look` 511/584 · `walk_to` 2311/2386 · `say` 1156/1019 ·
+`pick_up` 524/609 · `drop_into` 1695/1297. Every tool is ~3–5× its mock cost, which is
+the 400ms pump and the network, not the model. `RateLimitEvent` once per run, all
+`status: allowed`, `five_hour`, none throttled.
+
+### The prediction, and the one it got right for the wrong reason
+
+Predicted 10–20 turns; it was 6. None of the three predicted failures happened: the box
+was visible immediately (no `wait` needed), nothing bounced, and `look` resolved the
+banker's name on the first call.
+
+The prediction that did land is the one registered as a worry rather than as a forecast:
+**every run took `say("bank")` and none opened a menu.** That is now five model episodes
+across two scenarios with zero popup coverage.
+
+**s3-popup-probe** was an attempt to force it: stage the character at (2609,489), 14
+tiles out, past the banker's 12-tile keyword range so speech could not work from the
+start tile. It did not force anything — the model walked to `(2610,477)` first, which put
+it three tiles away, and then said "bank". The strategy is *approach, then speak*, and no
+starting distance defeats it. Recording that as a failed probe rather than as an S run,
+since it changes the fixture.
+
+### Closing the popup gap without a model
+
+Since no episode will exercise the popup route, `tests/test_live_bank_trip.py` (marked
+`live`) does it by hand against the same staged shard — the §D24 canned-sequence idea,
+moved from the mock to ServUO. It walks, calls `look`, requests the menu, opens the box,
+lifts and drops, with no LLM in the loop, and asserts what the mock could only claim:
+
+- the menu really is **four entries in ServUO's order** — `[0] Open Paperdoll`,
+  `[1] Open Bankbox`, `[2] Buy`, `[3] Sell`;
+- every label **resolved through the shard's own Cliloc table** (no `#3006105`, which
+  would be checklist (f));
+- nothing flagged `(disabled)` from adjacent, and the selection produced
+  `bank box … open (N items) — container worn on you; drop target ok` plus the
+  `Bank container has …` journal line that is the only real evidence of an open box (§D4);
+- the deposit passed the judge, and `scripts/classify.py` fires nothing on the rows.
+
+Both tests pass (`uv run pytest -q -m live tests/test_live_bank_trip.py` → 2 passed,
+40.8s). So the popup path is now **verified on the shard, by a canned sequence** — but
+still **unexercised by a model**, and that distinction should survive into Phase 1. If it
+matters that a model can navigate the range trap, the way to find out is to withhold
+`say`, and that is a decision about what to measure rather than a defect to fix.
+
+### Harness defects
+
+**One, found before any S episode ran and fixed:** `terrain.origin` is the window's
+top-left corner, not the player (commit `b60eef4`, detailed in the pre-registration
+above). Every shard map was six tiles out of place; the mock made the same mistake, so
+411 offline tests and three M runs had passed over it.
+
+**One minor recording defect, fixed:** `staging/shard.py` recorded `banker_pos` from the
+mobile as `GmControl.stage_npc` first found it — before that function corrects a drifted
+`[Add` back onto the requested tile — so the first staged scene reported (2610,474) for a
+banker actually standing at (2610,475). The position is now read back from an observation
+after the GM has closed, which is where the agent will find it.
+
+Neither was caused by the model and neither required an S re-run: the terrain fix landed
+before s1, and the `banker_pos` fix is a log field. **3 of the 4 permitted S runs were
+used.**
+
+### Deviation from §10.3, as pre-registered
+
+The bridge `ready` patch (`map_loaded` / `speech_loaded` / `cliloc_loaded`) was **not**
+made: `../anima-client` is another agent's worktree today and this project does not write
+to it. §10.3's stated fallback is in force — `staging/shard.py` refuses to hand over a
+scene whose `bridge.log` lacks `"map data loaded"`, and `tests/test_live_handshake.py`
+(Day 4's first command, 6 passed) checks that line, `"speech.mul loaded"`, schema 31, the
+terrain window and its corner relation. Worth doing properly when that worktree frees up:
+a grep over a log file is a weaker check than a boolean on the ready event, and it can
+only ever be checked at startup.
