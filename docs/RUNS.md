@@ -182,3 +182,146 @@ around x=105 without the model ever issuing a `walk`. The predicted failure ("ov
 - The model wrote its closing reply in Korean. `setting_sources=[]` held — the transcript
   contains no `CLAUDE.md`, no `MEMORY.md` and no language instruction — so this is the
   model's own choice in free text after the work was done, and it touched no tool call.
+
+---
+---
+
+# S — pre-registration
+
+*(written and committed before the first scenario-S episode ran; the commit before this
+one is the terrain fix, and there are no `shard_bank` run directories in the tree)*
+
+## Runs and the pass rule (§12)
+
+**S ≥ 2 runs. Pass = at least one PASS verdict in ≤ 25 turns, and zero deaths.**
+
+Same judge as M, `min_gold=100` (what `[AddToPack Gold 100` stages), `max_turns=40`,
+`wall_s=600`, `tick_s=0.4` (the bridge's own pump). A run that ends `fixture_failed` —
+staging refused, no map data, baseline wrong — is not a model failure and is not counted
+against the rule; it is recorded and re-run.
+
+## The fixture, and how it was calibrated
+
+- **Banker** at `BANKER_SPOT[-1] = (2610, 475)`, `[Add Banker` then `[Set CantWalk true`
+  so it cannot wander out of range mid-episode.
+- **Character** at **(2609, 481)** — six tiles south of the banker.
+
+  §10.3 asked for a start tile 6–8 tiles from `TRADE_HUB` *"on the east-west line"*.
+  That line does not exist here. Reading Minoc's land data through anima2's `uomap`
+  (`land_cells` / `land_walkable`, map 1) along y=474 gives, for x=2600…2621:
+
+  ```
+  ..##..###...####......
+    ^2600        ^2612
+  ```
+
+  The hub sits in a three-tile pocket (x=2609–2611) walled at x=2608 and x=2612:
+  `walkable_run(1, 2610, 474, ±1, 0, 12)` returns **1** in both directions. There is no
+  six-tile east-west run to start on.
+
+  What does run is **north-south**: x=2608–2610 is walkable and flat at z=20 from y=475
+  to y=486 (`walkable_run(1, 2610, 475, 0, 1, 12) == 12`). (2609, 481) is on it, six
+  tiles from the banker, with walls on both sides — which is what §10.3 actually wanted
+  from the start tile: a real route, not a step.
+
+  Confirmed live rather than inferred. Staged, then read the bridge's own terrain window
+  back through the report:
+
+  ```
+  [map r=6] (@=you  #=blocked  .=open  B=0x4B35)
+    #####..B.####
+    #####...#####
+    #####...#####
+    #####...#####
+    #####...#####
+    ####....#####
+    ####..@.#####
+    ####....#####
+    ###.....#####
+    ##......#####
+    ##......#####
+    #.......#####
+    ........#####
+  ```
+
+## Predictions
+
+- **10–20 turns**, against a 25-turn pass line. M took 6, but S adds the corridor walk,
+  a banker whose name arrives empty (`look` has to click it — §D15), and 400ms per
+  observe instead of 200ms.
+- **Most likely failures, in order:** the box not visible immediately after the popup
+  (needs `wait`); a `drop_into` after walking, which bounces; the banker's name arriving
+  empty and the model not calling `look` to get it.
+- **Route:** unknown, and this is the interesting part. All three M runs took
+  `say("bank")` and never touched the popup. If S's banker also answers the keyword then
+  the popup path — the four-entry menu, the flags fixed at request distance, the 12-tile
+  entry range — will still have had zero model coverage after Day 4, and that should be
+  said out loud rather than quietly filed as a pass.
+
+## Classification
+
+Same mechanical checklist (a–f), same `scripts/classify.py`, applied before reading any
+transcript. Checks (a) and (e) matter more here than they did on the mock: (e)'s "with a
+bridge restart it is transport" branch can finally fire, since `ResilientIpcBody` really
+can replace a dead bridge mid-episode and `meta.bridge_restarts` records it.
+
+## Deviations from §10.3, decided in advance
+
+- **The bridge `ready` patch was not made.** §3 wanted `map_loaded`/`speech_loaded`/
+  `cliloc_loaded` on the ready event, which is a change to `../anima-client` — another
+  agent's worktree today, and this project does not write to it. §10.3's stated fallback
+  is used instead: `staging/shard.py` greps `bridge.log` for `"map data loaded"`, refuses
+  to hand over a scene without it, and `tests/test_live_handshake.py` checks both that
+  line and `"speech.mul loaded"` as Day 4's first command. The strings are copied from
+  `agent.rs`, not guessed.
+
+## Control group, run first (§10.3 item 5)
+
+`cd ../anima2 && uv run python -m anima2.live_bank_goal --suffix poc` — today's shard,
+rule-based, no LLM:
+
+```
+GM staged B3 smith; subject=0x4B32 pos=(2609,474,20) proof_gold=100 banker=19251; closing GM
+tick=000 pack_gold=100 bank_gold=0 phase='bank' goal_id=1
+tick=005 pack_gold=0   bank_gold=0 phase='bank' goal_id=1
+tick=010 pack_gold=0   bank_gold=100 phase='craft' goal_id=None
+[FLAG] exact_popup_pickup_drop_order = True
+[FLAG] same_gold_serial_moved_pack_to_bankbox = True
+[FLAG] live_gold_delta_confirmed = True
+[FLAG] B3 BANK GOAL GATE PASSED: serial=19250 banker=19251 gold=1073868092
+       bankbox=1073868090 pack=100->0 bank=0->100 goal_id=1 ticks=14 cognition=14
+```
+
+All 16 flags true. So on today's shard the popup → bank box → deposit chain works and a
+banker `[Add`-ed at `BANKER_SPOT` serves it. Anything scenario S fails at is not the
+shard being broken.
+
+## Harness defect found and fixed before S ran
+
+**`terrain.origin` is the window's top-left corner, not the player.** POC-IMPL §3 wrote
+the index as `(y-oy+r)*side + (x-ox+r)`; `anima-core`'s `TerrainView` documents it as
+`(y - origin.1) * side + (x - origin.0)` with origin "the player minus `radius` on both
+axes, clamped at the map origin". The `+ r` double-counted, so every map the model read
+on the shard was offset by six tiles in both axes.
+
+It survived 411 offline tests and three clean M runs because the mock made the same
+mistake — `RoutedMockBody._terrain()` sent the player's tile as `origin`, exactly what
+the buggy reader expected. Two wrongs agreeing is not a test. The first real shard map
+looked like this:
+
+```
+  ..#####B?????        <- walls where the corridor is, and no data at all to the east
+  ..#####??????
+  ..####@??????
+```
+
+Fixed in `obs/terrain.py` (`tile_char`, `render_map`), `body/activities.py`
+(`terrain_blocked`, which `walk_to` uses for its blocked line and wall run),
+`anima_agent/anima2/mock_ext.py` (the mock now sends the corner), and the patch-4
+docstring in `scripts/sync_anima2.py`. Regression tests: `tests/test_terrain_origin.py`
+builds windows by hand with an origin that is *not* the player's tile and checks every
+reader, and `tests/test_live_handshake.py` asserts the corner relation against the real
+bridge — the only place the two-wrongs-agreeing failure could ever have been caught.
+
+Commit `b60eef4`. **M's three runs are unaffected** — the mock and the reader agreed, so
+those maps were drawn correctly; only the shard was wrong, and no shard episode had run.
