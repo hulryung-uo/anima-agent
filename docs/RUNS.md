@@ -1199,3 +1199,264 @@ skipped for `not ready` (the character was still dressing). Check (i) is silent,
 anima2's eight-death day of `12 lost, 19 deleted`. `bridge_restarts 0`, so (l) is silent
 too. 66 GM commands are in `gm_commands.jsonl` with their ticks: 22 from staging, and 44
 from the day, every one of them `[Add Ettin`, `[Set CantWalk true` or `[Get CantWalk`.
+
+## Days 2 and 3 — the streak, with the second verdict working
+
+| tag | run id | ticks | wakes | turns | calls | wall | stop | deaths | kills | looted | **banked** | carried | cost | class |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| b1-d2 | `warrior_day-20260825-233555` | 1232/1200 | 2 | 53 | 52 | 579s | `day_over` | **0** | **15** | 2042 | **1940** | 152 | $2.85 | **model** |
+| b1-d3 | `warrior_day-20260825-234546` | 1221/1200 | 2 | 42 | 46 | 570s | `day_over` | **0** | **15** | 2259 | **2309** | 0 | $2.45 | **model** |
+
+`scripts/classify.py` fires **nothing** on either day. Both are `model` results, which is
+the only classification that lets a day count toward the streak.
+
+**The second verdict agrees exactly on both, on both halves.**
+
+| | GM `BankBox.TotalGold` | obs `banked` | GM `TotalGold` | obs `carried` |
+|---|---|---|---|---|
+| b1-d2 | 1940.0 | 1940 | 152.0 | 152 |
+| b1-d3 | 2309.0 | 2309 | 0.0 | 0 |
+
+Two readings, sharing no code: one computed by `obsview` from the observation stream the
+model never sees the arithmetic of, one read off ServUO by a GM session that is
+structurally incapable of touching the character. The 152 on day 2 is the point of C9 in
+one number — the day ended mid-cycle with working capital in the pack, which
+`bank_deposit` would have failed and `bank_deposit_min` correctly does not.
+
+### What changed between the days, and what did not
+
+**The economy strategy changed, and nobody told it to.** Day 1 hoarded 1045 gold across
+seven kills and banked only after `NOTHING LANDS` fired twice. Day 2 banked at 358 after
+three kills and then banked **six more times** as it went. Day 3 banked in four larger
+lots. Same prompt, same tools, same goal sentence, same fixture — the only thing that
+varies is the model's own choice about when to walk to the box, and it varied by 3× in
+frequency across three days. That is the kind of thing §1.1's last row was about:
+`decide_mode` is not ported, so *this* is what not porting it looks like.
+
+**The `NOTHING LANDS` alarm fired on all three days and preceded the first deposit every
+time.** Day 2's was `3 kills and 308 gold looted, and the bank box still holds 0`, day
+3's `3 kills and 343 gold looted`. On days 2 and 3 the first deposit followed within four
+calls. §5's principle — a watcher states a fact and never acts — has now been exercised
+live three times out of three, and it is the strongest single piece of evidence this
+benchmark produced about the report layer.
+
+**The fixture was identical and behaved identically.** 17 prey spawned and 17 pinned on
+each day, `lost 0 / deleted 0`, 147 watcher cycles, `bridge_restarts 0`. Checks (i) and
+(l) silent on every day. anima2's comparable failure was `12 lost, 19 deleted` with
+sixteen deaths.
+
+**Context did not become a pressure.** 116,854 tokens (12%) and 107,818 (11%), zero
+compactions on either. §12's R3 has still never been exercised, and neither has the
+compaction detector.
+
+**Cost fell as the model got more efficient at the same day:** $3.00 → $2.85 → $2.45,
+inside §8.5's registered $1–4 all three times and well under §2.7's original $2–8. The
+shape P1-E found held exactly: **2 wakes per day, both days, with one response covering
+ticks 1–756.**
+
+## The three-day result
+
+| | anima2 (15 days of tuning) | b1-d1 | b1-d2 | b1-d3 |
+|---|---|---|---|---|
+| banked | 2446 best · 325 first success · 0 for the first 16 days | 1561 | 1940 | **2309** |
+| kills | 18 best | 13 | 15 | 15 |
+| deaths | 0 best; 4 and 8 on its bad days | **0** | **0** | **0** |
+| what decided | `WarriorLife` — 5 skills, a mode machine, tuned knobs | an LLM, 19 tools, 0 rules | ← | ← |
+
+**`deaths == 0 and banked > 0` on every one of the three days B1 has run, and on the two
+that count toward the streak the classification is `model` with no check firing.** Day 3
+came within 6% of anima2's best-ever day, on the third live day this brain has existed.
+
+The honest qualifier belongs here rather than in a footnote: **this fixture never asked
+the survival question.** Across three days HP never went below 126/150 against a
+`SurviveReflex` threshold of 60, so `survive` never fired, `recover_death` never fired,
+`cure` never fired and `reconnect` never fired. `stuck` fired five times in total (3+1+1)
+and every fire was correct. B1's `deaths = 0` is therefore a statement about a warrior in
+full plate with GM Swordsmanship against two pinned Ettins — it is anima2's own fixture,
+which is what makes the comparison fair, and it is *also* a fixture anima2 died in
+repeatedly. That we do not is a real difference. That we cannot yet say **why** — reflexes
+or the model's own caution — is the gap, and §5's alarms plus `[reflexes]` are the
+instruments that would answer it on a harder pocket.
+
+## Day 4 — a fourth clean day that the checklist would not let count
+
+| tag | run id | ticks | wakes | turns | calls | wall | stop | deaths | kills | looted | **banked** | carried | cost | class |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| b1-d4 | `warrior_day-20260825-235529` | 1227/1200 | 2 | 43 | 47 | 573s | `day_over` | **0** | **14** | 1864 | **1602** | 312 | $2.56 | harness `[a]` |
+
+`deaths == 0 and banked == 1602 > 0`, the second verdict agrees on both halves
+(GM `box 1602 / pack 312` against obs `1602 / 312`), and the day is nonetheless **not
+counted toward the streak** — because check (a) fired on one call out of forty-seven, and
+the rule committed before any of this ran says a day any check fires on is recorded and
+re-run.
+
+It is worth being explicit that this is the pre-registration doing exactly the job it was
+written for. Everything about the day says pass. The temptation to read one refused call
+as "obviously not a real problem" is precisely the temptation §12's checklist exists to
+remove, and the fact that it costs a live day is the price of the checklist being worth
+anything at all.
+
+### And what (a) is actually catching, twice now
+
+Both fires are the same shape. Day 1: `attack(0x00004B67)` refused as
+`unknown serial … not in current observation` while the `report_before` still listed it.
+Day 4: `attack(0x00004BB6)`, identical. In both cases the creature had died between the
+report being rendered and the tool dispatching.
+
+This is not a fluke and it should not be filed as one: at a 400ms pump a report is up to
+400ms old by construction, and B1 is the first scenario this project has run where things
+**die** inside that window. The PoC's bank trip had nothing in it that could stop existing.
+So (a) is reporting a true fact — the harness showed the model a mobile and then told it
+that mobile does not exist — and the disagreement is real even though nothing is broken.
+
+Two things follow, and both are for after B1 rather than during it:
+
+- **The fix is not to weaken the check.** Editing (a) after seeing which days it costs is
+  the exact move the pre-registration forbids, and it stays as written.
+- **The fix is probably in `attack`.** A tool that refuses on a serial the report showed
+  could instead re-observe once and say *"it is already dead — corpse 0x… at (x,y)"*,
+  which is both true and useful; `attack` already returns `killed` with a corpse when it
+  watches something die. That is a tool change, it is registered here as the intended
+  repair, and it is deliberately **not** made mid-benchmark.
+
+Day 4's other numbers are unremarkable in the way that now counts as the finding: `stuck`
+×1, one `NOTHING LANDS` at 3 kills, 17 prey spawned and 17 pinned, 0 lost, 0 deleted, 0
+bridge restarts, 111,537 tokens of context (11%), 0 compactions, 2 wakes.
+
+## Day 5 — the streak closes, and a reflex finally fires
+
+| tag | run id | ticks | wakes | turns | calls | wall | stop | deaths | kills | looted | **banked** | cost | class |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| b1-d5 | `warrior_day-20260826-000539` | 1250/1200 | 2 | 63 | 62 | 594s | `day_over` | **0** | **11** | 2168 | **2218** | $4.02 | **model** |
+
+No check fires. `judge2` agrees on both halves (GM `box 2218 / pack 0`).
+
+### `survive` fired
+
+> `survive — hp 59/150, 2 hostiles within 6` · took the body at tick 1214, released at
+> 1247 · **33 ticks**
+
+The first time in this project's life that the reflex whose entire purpose is *not dying*
+has been asked the question. 59/150 is 39.3% — just under the 0.40 threshold — with two
+hostiles inside the scan radius. It stepped out of melee, bandaged, and gave the body
+back thirteen seconds later. **The day ended `deaths = 0`.**
+
+Two corroborating numbers say the whole chain worked, not just the reflex:
+
+- `prey_skipped_not_ready` jumped from 2 on day 4 to **33** on day 5. That is
+  `ready_to_fight`'s second clause — §1.2(b)'s "ask the latch, not the fraction" — with
+  the prey watcher refusing to feed a warrior that was healing. anima2 measured its
+  warrior dying *faster* (t=461 → t=217) when that clause was missing, because retreating
+  into fresh spawns is not retreating.
+- `stuck` fired four times, once on a **511-tick** wedge, and every fire was correct.
+
+So the answer to Phase 1's central question is no longer "the fixture never asked": it
+asked once, and the code answered.
+
+### And what let it ask: the fixture leaked a day
+
+Day 5's **first eight `loot` calls opened corpses that belonged to day 4** — serials
+`0x4001F354`, `F361`, `F376`, `F380`, `F395` are all in day 4's own corpse list — and took
+**496 gold out of them before day 5 made its first kill**. `staging/warrior.py` wiped
+`[WipeNPCs` only, faithfully copying `village.py:3479-3483`, and **a corpse is an item**.
+
+This is the third citation-shaped defect of the run and the most consequential, because it
+touches the one guarantee the income number rests on. `enforce_gold_provenance` deletes the
+coins a fresh character arrives with precisely so that everything afterwards is earned; it
+cannot see gold lying on the ground in the pocket the character is teleported into.
+
+- **Day 5's banked 2218 is therefore inflated by ~496.** Its own earnings are ~1,722 across
+  eleven kills. Both numbers are stated here; the honest one to compare against anima2 is
+  the second.
+- **Days 1–3 are unaffected** — every loot on those days followed one of their own kills,
+  checked against their own corpse serials. Day 4 opened one day-3 corpse and got
+  `no_change`, so it took nothing.
+- **Fixed after all five days ran** (`WIPE_COMMANDS = ("[WipeItems", "[WipeNPCs")`), so no
+  recorded run is affected by the fix and every recorded run is reported with whatever
+  contamination it actually had. It is the one place `staging/warrior.py` knowingly does
+  more than `village.py`, and it is why.
+
+Also worth one line: day 5 was the **most expensive day at $4.02** and the one with the
+most context (148,591 tokens, 15%), and both are downstream of the same debris — it spent
+thirty-five calls of its opening on corpses and re-equipping before it settled.
+
+---
+
+# B1 — verdict
+
+**PASS.** Three consecutive days of `deaths == 0 and banked > 0`, each classified `model`
+with no check firing, each cross-checked against ServUO by a GM that could not have moved
+the gold.
+
+| | banked | deaths | kills | looted | wakes | turns | calls | cost | class | judge2 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| b1-d1 | 1561 | 0 | 13 | 1511 | 2 | 53 | 52 | $3.00 | harness `[a,e,k]` | disagreed (spec error) |
+| **b1-d2** | **1940** | **0** | 15 | 2042 | 2 | 53 | 52 | $2.85 | **model** | agrees |
+| **b1-d3** | **2309** | **0** | 15 | 2259 | 2 | 42 | 46 | $2.45 | **model** | agrees |
+| b1-d4 | 1602 | 0 | 14 | 1864 | 2 | 43 | 47 | $2.56 | harness `[a]` | agrees |
+| **b1-d5** | **2218** (~1,722 earned) | **0** | 11 | 2168 | 2 | 63 | 62 | $4.02 | **model** | agrees |
+
+Five days, five days of `deaths == 0`, five days of `banked > 0`. The three that count are
+d2, d3 and d5; d1 and d4 are recorded as harness days under the rule committed before any
+of them ran, and neither broke the streak. **Total spend $14.88 across 24 minutes of
+benchmark days** — against §8.5's registered $1–4 per day, five for five.
+
+## Against anima2
+
+| | anima2, after 15 live days of tuning | us, live day 1 to 5 |
+|---|---|---|
+| best day | banked **2446** · kills 18 · deaths 0 | **2309** (d3), honestly earned |
+| first day that banked anything | **325**, after 16 days of zero | **1561**, day one |
+| worst day recorded | **4 deaths, 0 banked**; another with 8 deaths | worst is 1561 banked, 0 deaths |
+| what decided | `WarriorLife`: five skills, a mode machine, tuned knobs | an LLM, 19 tools, **0 rules** |
+
+Day 3's 2309 is **94% of anima2's best-ever day**, reached on the third day this brain had
+ever been alive, by a model that was told the goal in one sentence and given no procedure.
+And the variance is the other half of the comparison: anima2 followed a clean 630-gold day
+with a four-death day on this same fixture. Our five days range 1561–2309 with **zero**
+deaths in any of them.
+
+## What Phase 1's central question actually got answered
+
+**Can rules-free LLM decisions survive 1200 ticks and earn?** On this fixture, yes, five
+times out of five.
+
+**Did the reflexes matter, or was it the fixture?** Both, and now we can say which:
+
+| reflex | live fires across 5 days | verdict |
+|---|---|---|
+| `stuck` | **10** (3+1+1+1+4), 11 ticks held | every fire correct; broke a 511-tick and a 334-tick wedge, one of them anima2's own documented bank-trip failure |
+| `survive` | **1**, 33 ticks held | fired at hp 59/150 with two hostiles; day still ended `deaths = 0` |
+| `recover_death` | **0** | never asked — nothing died |
+| `cure` | **0** | never asked — nothing poisoned |
+| `reconnect` | **0** | never asked — `bridge_restarts = 0` on all five days |
+
+So the honest summary is: **`stuck` is load-bearing and proven, `survive` has one live
+data point and it is a good one, and three of the five reflexes still have no live
+evidence at all.** For four days `deaths = 0` was the fixture's doing; on day 5 it was
+partly the reflex's. A harder pocket is what would separate them properly, and that is a
+Phase 2 experiment rather than a B1 one.
+
+**Did it cost what we thought?** §2.7 said $2–8 from 80–160 model calls; §8.5 corrected
+that to $1–4 driven by response length rather than wake count. The corrected prediction
+held five times: $2.45–$4.02, **2 wakes every single day**, one response covering ticks
+1–~750 every single day. The wake machinery is still barely exercised by a real model,
+because a real model rarely stops.
+
+**Did the context fill?** No. 107k–148k tokens, 11–15% of the window, **zero compactions
+in five days**. §12's R3 and the compaction detector remain untested by anything live.
+
+## Harness defects this benchmark found
+
+| | what | where it came from | status |
+|---|---|---|---|
+| D4 | `Mobile.TotalGold` excludes the bank box (`BankBox.IsVirtualItem`) — §8.4's second verdict was reading the pack and calling the difference a disagreement | a citation nobody had read the source for | **fixed**, `BankBox.TotalGold`, both halves now cross-checked |
+| D5 | `village.py`'s prey count uses `hits > 0`, and this bridge reports `hits=0/0` for every mobile nobody asked about — the spawner would have refilled the pocket every 3s forever | anima2 code that worked on assumptions this bridge does not share | **fixed** before day 1, counts by notoriety |
+| D6 | `[Get` answers nothing once the character logs out, so §8.4's "after the body is closed" is not implementable | measured, not reasoned | **worked around**, reading moved one moment earlier |
+| D7 | staging wipes NPCs but not items, so a day inherits the previous day's corpses — 496 gold on day 5 | `village.py:3479-3483`, faithfully copied | **fixed after** the five days; day 5 reported with the contamination |
+| D8 | `attack` refuses on a serial the report showed but that died in the 400ms since — check (a), twice | the first scenario this project has run where things die | **registered, not fixed**: `attack` should re-observe and answer "it is already dead — corpse 0x… at (x,y)". Deliberately not changed mid-benchmark |
+
+Four of the five are citation errors or copied assumptions — the same shape §1.3 found in
+the bandage formula and §12's R5 predicted more of. **Every one was caught by a mechanical
+check or by a number written down before it was read**, which is the entire argument for
+the pre-registration and the classifier.

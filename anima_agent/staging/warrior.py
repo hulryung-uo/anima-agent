@@ -23,7 +23,8 @@ So every number here is a citation, not a choice:
   (~50% of runs)" was a random stock table, and the brain was right all along.
 * **Wipe first, then stage** (`village.py:3479-3483`), at `z=0` because `command_area`
   targets ground and ServUO's `LandTarget` overwrites the sent z with
-  `map.GetAverageZ(x, y)` before anything reads it.
+  `map.GetAverageZ(x, y)` before anything reads it. Items as well as mobiles — see
+  `WIPE_COMMANDS`, the one place this file knowingly does MORE than the original.
 * **No prey at staging time** (`village.py:3575-3593`). `gm.stage` puts the suit and the
   blade in the *pack*; only a running body can put them on. anima2 stood a naked
   character next to two pinned Ettins and lost three consecutive live days to it — twice
@@ -137,6 +138,16 @@ CHARACTER_NAME = "Anima"
 #: them, at `z=0` because `LandTarget` overwrites the sent z anyway.
 WIPE_RADII: tuple[int, ...] = (20, 12, 6)
 WIPE_Z = 0
+
+#: **`[WipeItems` as well as `[WipeNPCs`, which `village.py` does not do.** anima2 wiped
+#: only mobiles, and B1 day 5 shows what that costs across days: its first eight `loot`
+#: calls opened corpses left by day 4 and took **496 gold out of them before its own
+#: first kill**. `enforce_gold_provenance` deletes the coins a character arrives with so
+#: that everything later is earned; a pocket that keeps the previous day's corpses
+#: defeats that guarantee from outside the character. Added AFTER B1's five days ran, so
+#: no recorded run is affected by it — the days are recorded with the contamination they
+#: had (`docs/RUNS.md`).
+WIPE_COMMANDS: tuple[str, ...] = ("[WipeItems", "[WipeNPCs")
 
 #: `village.py:3536-3568`: role, the `[Add` argument, and the ray it is placed along.
 SHOPS: tuple[tuple[str, str, tuple[int, int]], ...] = (
@@ -450,9 +461,10 @@ def _stage_with_gm(gm: GuardedGm, ipc: Any, serial: int, *, sx: int, sy: int,
     #    accumulate across runs: anima2's 2026-08-24 tapes opened `DEAD at first
     #    observation` twice, killed by the PREVIOUS run's ettins.
     for radius in WIPE_RADII:
-        _require(gm.command_area("[WipeNPCs", sx - radius, sy - radius,
-                                 sx + radius, sy + radius, WIPE_Z),
-                 f"[WipeNPCs r={radius}")
+        for command in WIPE_COMMANDS:
+            _require(gm.command_area(command, sx - radius, sy - radius,
+                                     sx + radius, sy + radius, WIPE_Z),
+                     f"{command} r={radius}")
 
     # 5. Skills, kit, and the teleport that `stage`'s GM detour makes work for an
     #    account that has never been staged before.

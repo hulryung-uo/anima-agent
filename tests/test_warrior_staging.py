@@ -338,3 +338,26 @@ def test_a_second_opinion_that_raises_never_costs_the_day(tmp_path):
     out = b1.confirm(FakeVerdict(1561, 0))
     assert out["read"] is False and "bridge process" in out["reason"]
     assert _classify_day({**CLEAN_DAY}, out) == {"k"}
+
+
+def test_the_pocket_is_cleared_of_items_as_well_as_mobiles():
+    """B1 day 5 opened day 4's corpses and banked 496 gold it had not earned.
+
+    `village.py` wipes only NPCs, and within one anima2 run that is enough. Across days
+    it is not: a corpse is an ITEM, it outlives the mobile, and `enforce_gold_provenance`
+    cannot see gold that is lying on the ground when the character logs in.
+    """
+    assert staging.WIPE_COMMANDS == ("[WipeItems", "[WipeNPCs")
+
+
+def test_every_wipe_radius_issues_every_wipe_command(tmp_path):
+    fake = FakeGm()
+    journal = staging.GmJournal(tmp_path / "gm_commands.jsonl")
+    gm = staging.GuardedGm(fake, journal, player_serial=PLAYER, phase="staging",
+                           guard=False)
+    for radius in staging.WIPE_RADII:
+        for command in staging.WIPE_COMMANDS:
+            gm.command_area(command, -radius, -radius, radius, radius, staging.WIPE_Z)
+    issued = [r["command"] for r in rows(tmp_path)]
+    assert len(issued) == len(staging.WIPE_RADII) * len(staging.WIPE_COMMANDS)
+    assert set(issued) == set(staging.WIPE_COMMANDS)
