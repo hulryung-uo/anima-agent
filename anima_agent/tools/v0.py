@@ -1,0 +1,531 @@
+"""TOOLS_V0 — the eleven verbs the model has, and nothing else (POC-IMPL §7).
+
+Each tool is a thin wrapper: parse the arguments, build the `Activity` that knows how to
+watch for its own result, submit it to the loop, and hand back what came out. All the
+judgement lives in `body/activities.py`; all the world state lives in `body/sensed.py`.
+What is left here is the seam between a JSON schema and a body, and three rules that
+belong nowhere else:
+
+**A serial the observation has never shown is refused before it is sent.** The shard
+answers a bad serial with silence, so the model would learn nothing from trying. The
+refusal names the tool that fixes it (`call look`).
+
+**`ok=False` means the harness failed, not the world.** `blocked`, `timeout`,
+`bounced`, `refused` are all *information* — the run went as it went — and marking them
+as errors would teach the model that a wall is a malfunction. Only a schema violation or
+a dead body sets `is_error` (§7).
+
+**The descriptions carry the interface facts a tool argument implies.** The direction
+table, "omit `amount` and you lift the whole stack", "`use` is a double-click and NPCs
+do not answer one" — those are properties of the verb, and a model that has to guess
+them wastes turns discovering what the harness already knew (§D27).
+
+Nothing here contains a procedure. There is no tool that banks gold; there is a tool
+that opens menus and a tool that drops things, and the order is the model's problem.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+from typing import Any
+
+from ..anima2.geometry import chebyshev
+from ..body import activities as act
+from ..body.activities import (
+    DropAtActivity,
+    DropIntoActivity,
+    LookActivity,
+    PickUpActivity,
+    PopupRequestActivity,
+    PopupSelectActivity,
+    WaitActivity,
+    WalkStepsActivity,
+    WalkToActivity,
+    say_activity,
+    use_activity,
+)
+from ..body.loop import FUTURE_GRACE_S
+from ..body.protocols import Outcome
+from ..obs import report as report_mod
+from .spec import SERIAL_SCHEMA, ToolCtx, ToolResult, ToolSpec, parse_serial
+
+#: `Outcome.kind`s that mean the harness broke rather than the world said no (§7).
+ERROR_KINDS = frozenset({"schema_rejected", "body_error"})
+
+#: Second-budgets per §4: `walk_to` gets a minute, everything else fifteen seconds.
+#: `wait` sets its own (`seconds + 2` ticks) and is left alone.
+WALK_TO_BUDGET_S = 60.0
+DEFAULT_BUDGET_S = 15.0
+
+#: How many during-the-tool journal lines ride in the result text before the situation
+#: report's own journal section takes over. Six is enough for a keyword exchange.
+JOURNAL_IN_RESULT = 6
+
+#: The mock and the shard both answer a `say` within two ticks or not at all (§7).
+SAY_SETTLE_TICKS = 2
+
+
+# --- assembly -------------------------------------------------------------------------
+
+def make_report_fn(loop: Any):
+    """The `report_fn` a `ToolRunner` is built with: render, then mark the journal read.
+
+    Two jobs in one place because they are the same job. The report's
+    `[journal since your last tool result]` is defined by a cursor, and §5 says every
+    tool result advances it — so the advance has to happen immediately after the render
+    and nowhere else. Do it earlier and a line that arrived while the loop was idle is
+    lost; do it later and the model reads the same line twice.
+
+    The previous snapshot is kept for the same reason: the report's `+`/`-` deltas are
+    "since the model last looked", which is exactly one render ago.
+    """
+    state: dict[str, Any] = {"prev": None}
+    sensed = getattr(loop, "sensed", None)
+
+    def report_fn(snapshot: Any) -> str:
+        text = report_mod.SituationReport.render(snapshot, prev=state["prev"])
+        state["prev"] = snapshot
+        if sensed is not None:
+            sensed.advance_cursor()
+        return text
+
+    return report_fn
+
+
+# --- shared plumbing ---------------------------------------------------------------------
+
+def _schema(properties: dict, required: list[str] | None = None) -> dict:
+    """A strict schema: every property required, nothing extra accepted (§7).
+
+    Optional arguments are typed nullable rather than left out of `required`, because
+    "strict" on both the OpenAI and Anthropic sides means every key is present. `null`
+    is the way to say "omitted", and each description says what omitting it does.
+    """
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties if required is None else required),
+        "additionalProperties": False,
+    }
+
+
+def _nullable(schema: dict) -> dict:
+    """`{"type": "integer"}` -> accepts an integer or `null`."""
+    out = dict(schema)
+    kind = out.get("type")
+    if isinstance(kind, str):
+        out["type"] = [kind, "null"]
+    return out
+
+
+NULLABLE_SERIAL = {
+    "anyOf": [SERIAL_SCHEMA, {"type": "null"}],
+}
+
+
+def _opt(args: dict, key: str) -> Any:
+    """An argument that may be absent or explicitly null — both mean "omitted"."""
+    value = args.get(key)
+    return None if value is None else value
+
+
+def _serial(ctx: ToolCtx, args: dict, key: str) -> tuple[int | None, ToolResult | None]:
+    """Parse a serial argument and check the observation has actually shown it.
+
+    §7's allowed set is `mobiles ∪ items ∪ {held}` — the cursor is in the set because
+    what is on it appears in no observation at all (§D3). Anything else is refused here
+    rather than sent, because the server's answer to a bad serial is nothing.
+    """
+    raw = _opt(args, key)
+    if raw is None:
+        return None, None
+    try:
+        serial = parse_serial(str(raw))
+    except ValueError:
+        text = f"Input validation error: {key} must be hex (0x...) or decimal"
+        return None, ToolResult(ok=False, text=text,
+                                outcome=Outcome("schema_rejected", text))
+    snap = ctx.snapshot()
+    if serial not in act.known_serials(snap):
+        # One phrasing, carried by both the Outcome and the result: the report quotes
+        # the Outcome into `[last actions]` and the model reads the result, and the two
+        # saying different things about the same refusal is how a transcript stops
+        # being readable.
+        text = (f"unknown serial {act.hex_serial(serial)}: "
+                "not in current observation — call look")
+        return None, ToolResult(ok=True, text=text, outcome=Outcome("refused", text))
+    return serial, None
+
+
+def _budget(ctx: ToolCtx, activity: Any, seconds: float) -> Any:
+    """Give an activity a second-budget converted to this body's ticks (§4)."""
+    activity.deadline_ticks = act.ticks_for(seconds, ctx.loop.tick_s)
+    return activity
+
+
+def _run(ctx: ToolCtx, activity: Any) -> ToolResult:
+    """Submit, block on the Future, and turn the Outcome into a tool result.
+
+    The wait always outlives the activity's own deadline by `FUTURE_GRACE_S`, so a
+    hang is reported as a timeout with a reason instead of as a tool that never
+    returned. If the wait does expire, the activity is cancelled — leaving one running
+    would make the next `submit` a `RuntimeError` for a reason the model never saw.
+    """
+    before = ctx.snapshot()
+    tick_s = max(getattr(ctx.loop, "tick_s", 0.0) or 0.0, 0.0)
+    timeout = activity.deadline_ticks * tick_s + FUTURE_GRACE_S
+    future = ctx.loop.submit(activity)
+    try:
+        outcome = future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        ctx.loop.cancel(f"{activity.name} exceeded {timeout:.0f}s")
+        outcome = Outcome(
+            "timeout", f"{activity.name} did not finish within {timeout:.0f}s")
+    return _result(ctx, outcome, before)
+
+
+def _result(ctx: ToolCtx, outcome: Outcome, before: Any) -> ToolResult:
+    """`Outcome.text` + whatever was said while the tool ran (§7)."""
+    text = outcome.text or ""
+    heard = [line for line in act.journal_lines(before, ctx.snapshot())
+             if line and line not in text]
+    if heard:
+        shown = heard[:JOURNAL_IN_RESULT]
+        more = len(heard) - len(shown)
+        suffix = " | ".join(shown) + (f" (+{more} more)" if more else "")
+        text = f"{text}\njournal: {suffix}" if text else f"journal: {suffix}"
+    return ToolResult(ok=outcome.kind not in ERROR_KINDS, text=text,
+                      outcome=outcome, data=dict(outcome.data))
+
+
+def _recording(name: str, fn):
+    """Wrap a tool's run so it lands one line in the report's `[last actions]`.
+
+    §5 puts this at the tool level, not the action level: one `walk_to` sends dozens of
+    `Walk`s, and five slots of those would push out the line that says what the model
+    actually tried. Only the FIRST line of the result is kept — the journal suffix and
+    the situation report belong in the result, not in a history of five of them.
+
+    The index is the body's own tool counter, which is the same unit
+    `[bank box] ... opened N actions ago` is measured in, so the two agree.
+    """
+
+    def run(ctx: ToolCtx, args: dict) -> ToolResult:
+        result = fn(ctx, args)
+        record = getattr(ctx.loop, "record_action", None)
+        if callable(record):
+            sensed = getattr(ctx.loop, "sensed", None)
+            kind = result.outcome.kind if result.outcome is not None else None
+            head = (result.text or "").split("\n", 1)[0]
+            # The report renders `tool(args) → kind: text` itself (§6), and §7's result
+            # lines already lead with their kind. Strip it here so the history reads
+            # `walk_to(118,104) → blocked: stopped at ...` and not `blocked: blocked:`.
+            if kind:
+                head = head.removeprefix(f"{kind}: ")
+            shown = {k: v for k, v in (args or {}).items() if v is not None}
+            record(name, shown, kind, head, getattr(sensed, "turn", 0))
+        return result
+
+    run.__name__ = f"run_{name}"
+    return run
+
+
+def _nearest_mobile(snap: Any) -> tuple[int, int] | None:
+    """The closest mobile and how far away it is — for a failure line, not a decision.
+
+    Deliberately says nothing about what the mobile IS. A tool that picked out "the
+    banker" would be this layer holding a rule; the model already knows what it was
+    talking to, and what it lacks is the distance.
+    """
+    obs = getattr(snap, "obs", None)
+    if obs is None or not obs.mobiles:
+        return None
+    best = min(obs.mobiles, key=lambda m: chebyshev(obs.player.pos, m.pos))
+    return best.serial, chebyshev(obs.player.pos, best.pos)
+
+
+# --- the eleven --------------------------------------------------------------------------
+
+def _look(ctx: ToolCtx, args: dict) -> ToolResult:
+    return _run(ctx, _budget(ctx, LookActivity(tick_s=ctx.loop.tick_s), DEFAULT_BUDGET_S))
+
+
+LOOK = ToolSpec(
+    name="look",
+    description=(
+        "Refresh your senses and return the situation report. Also asks any nearby "
+        "person whose name you do not know for it. Costs nothing but a turn; call it "
+        "whenever the last result left you unsure what is around you."
+    ),
+    input_schema=_schema({}),
+    run=_recording("look", _look),
+    read_only=True,
+)
+
+
+def _walk_to(ctx: ToolCtx, args: dict) -> ToolResult:
+    reach = _opt(args, "reach")
+    activity = WalkToActivity(
+        int(args["x"]), int(args["y"]),
+        reach=act.ROUTE_GOAL_SLOP if reach is None else int(reach))
+    return _run(ctx, _budget(ctx, activity, WALK_TO_BUDGET_S))
+
+
+WALK_TO = ToolSpec(
+    name="walk_to",
+    description=(
+        "Walk to (x, y) by the shortest route, going around walls and buildings. "
+        "Arrives when you are within `reach` tiles of the target (default 2, which is "
+        "as close as routing gets you to a tile somebody is standing on). Reports where "
+        "you actually stopped: it can arrive short, stop at a wall, or run out of time, "
+        "and it tells you which. Use this for any distance; `walk` is for single steps."
+    ),
+    input_schema=_schema({
+        "x": {"type": "integer", "description": "destination x"},
+        "y": {"type": "integer", "description": "destination y"},
+        "reach": _nullable({
+            "type": "integer", "minimum": 0, "maximum": 12,
+            "description": "how close counts as arrived; null means 2",
+        }),
+    }),
+    run=_recording("walk_to", _walk_to),
+)
+
+
+def _walk(ctx: ToolCtx, args: dict) -> ToolResult:
+    activity = WalkStepsActivity(int(args["dir"]), int(args["steps"]))
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+WALK = ToolSpec(
+    name="walk",
+    description=(
+        "Step up to `steps` tiles in one direction, counted in tiles actually moved. "
+        "Directions: 0=N (y-1), 1=NE, 2=E (x+1), 3=SE, 4=S (y+1), 5=SW, 6=W, 7=NW. "
+        "Stops early at a wall and says which tile blocked you. This cancels any route "
+        "a previous walk_to started."
+    ),
+    input_schema=_schema({
+        "dir": {"type": "integer", "minimum": 0, "maximum": 7,
+                "description": "0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW"},
+        "steps": {"type": "integer", "minimum": 1, "maximum": 8,
+                  "description": "how many tiles to try"},
+    }),
+    run=_recording("walk", _walk),
+)
+
+
+def _say(ctx: ToolCtx, args: dict) -> ToolResult:
+    activity = say_activity(str(args["text"]), str(args.get("mode") or "normal"),
+                            settle_ticks=SAY_SETTLE_TICKS, nearest=_nearest_mobile)
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+SAY = ToolSpec(
+    name="say",
+    description=(
+        "Speak out loud. Anyone nearby hears it, and some keywords make people react. "
+        "Returns whatever was said back within two ticks. Speech carries about 12 tiles."
+    ),
+    input_schema=_schema({
+        "text": {"type": "string", "minLength": 1, "maxLength": 128},
+        "mode": {"type": "string", "enum": ["normal", "whisper", "yell", "emote"],
+                 "description": "normal unless you have a reason"},
+    }),
+    run=_recording("say", _say),
+)
+
+
+def _use(ctx: ToolCtx, args: dict) -> ToolResult:
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    return _run(ctx, _budget(ctx, use_activity(serial), DEFAULT_BUDGET_S))
+
+
+USE = ToolSpec(
+    name="use",
+    description=(
+        "Double-click an ITEM (a door, a tool, a container) and report what changed. "
+        "People do not answer a double-click: to interact with someone, use "
+        "popup_request or say."
+    ),
+    input_schema=_schema({"serial": SERIAL_SCHEMA}),
+    run=_recording("use", _use),
+)
+
+
+def _popup_request(ctx: ToolCtx, args: dict) -> ToolResult:
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    activity = PopupRequestActivity(serial)
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+POPUP_REQUEST = ToolSpec(
+    name="popup_request",
+    description=(
+        "Ask an object or a person for their context menu, and read the entries back "
+        "with their numbers. A menu reaches you from about 18 tiles, but individual "
+        "entries need you closer and arrive marked (disabled) when you are too far — "
+        "and that marking is fixed at the moment you ask, so walking closer afterwards "
+        "does not enable anything. Ask again from where you intend to click."
+    ),
+    input_schema=_schema({"serial": SERIAL_SCHEMA}),
+    run=_recording("popup_request", _popup_request),
+)
+
+
+def _popup_select(ctx: ToolCtx, args: dict) -> ToolResult:
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    activity = PopupSelectActivity(serial, int(args["index"]))
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+POPUP_SELECT = ToolSpec(
+    name="popup_select",
+    description=(
+        "Choose an entry by number from the menu you last requested. The menu closes "
+        "the moment you answer, so a second attempt has nothing to click — request it "
+        "again first. Reports what the choice actually did."
+    ),
+    input_schema=_schema({
+        "serial": SERIAL_SCHEMA,
+        "index": {"type": "integer", "minimum": 0, "maximum": 31,
+                  "description": "the [n] from the menu"},
+    }),
+    run=_recording("popup_select", _popup_select),
+)
+
+
+def _pick_up(ctx: ToolCtx, args: dict) -> ToolResult:
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    amount = _opt(args, "amount")
+    activity = PickUpActivity(serial, None if amount is None else int(amount))
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+PICK_UP = ToolSpec(
+    name="pick_up",
+    description=(
+        "Lift an item onto your cursor. Omit amount (send null) to take the WHOLE "
+        "stack; give a number to split one, and the part you leave behind gets a new "
+        "serial which the result names. Your cursor holds one item at a time. Something "
+        "lying on the ground has to be within 2 tiles."
+    ),
+    input_schema=_schema({
+        "serial": SERIAL_SCHEMA,
+        "amount": _nullable({
+            "type": "integer", "minimum": 1,
+            "description": "null takes the whole stack",
+        }),
+    }),
+    run=_recording("pick_up", _pick_up),
+)
+
+
+def _drop_into(ctx: ToolCtx, args: dict) -> ToolResult:
+    container, refusal = _serial(ctx, args, "container")
+    if refusal is not None:
+        return refusal
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    activity = DropIntoActivity(container, serial)
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+DROP_INTO = ToolSpec(
+    name="drop_into",
+    description=(
+        "Put what your cursor holds into a container. Give the container's serial; the "
+        "item is whatever you are holding (pass serial to be explicit). If the "
+        "container will not take it the item comes back to where you got it and the "
+        "result says so — a bank box only accepts drops while it is open."
+    ),
+    input_schema=_schema({
+        "container": dict(SERIAL_SCHEMA,
+                          description="the container to drop into"),
+        "serial": dict(NULLABLE_SERIAL,
+                       description="null means whatever is on your cursor"),
+    }),
+    run=_recording("drop_into", _drop_into),
+)
+
+
+def _drop_at(ctx: ToolCtx, args: dict) -> ToolResult:
+    serial, refusal = _serial(ctx, args, "serial")
+    if refusal is not None:
+        return refusal
+    x, y = _opt(args, "x"), _opt(args, "y")
+    activity = DropAtActivity(None if x is None else int(x),
+                              None if y is None else int(y), serial)
+    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+
+
+DROP_AT = ToolSpec(
+    name="drop_at",
+    description=(
+        "Put what your cursor holds on the ground. Null x and y drop it at your feet; "
+        "a tile more than 2 away is out of reach."
+    ),
+    input_schema=_schema({
+        "x": _nullable({"type": "integer", "description": "null means your own tile"}),
+        "y": _nullable({"type": "integer", "description": "null means your own tile"}),
+        "serial": dict(NULLABLE_SERIAL,
+                       description="null means whatever is on your cursor"),
+    }),
+    run=_recording("drop_at", _drop_at),
+)
+
+
+def _wait(ctx: ToolCtx, args: dict) -> ToolResult:
+    seconds = int(args["seconds"])
+    return _run(ctx, WaitActivity(seconds, tick_s=ctx.loop.tick_s))
+
+
+WAIT = ToolSpec(
+    name="wait",
+    description=(
+        "Do nothing for a few seconds and report what changed while you waited. Use it "
+        "when you have asked for something and the answer has not arrived yet."
+    ),
+    input_schema=_schema({
+        "seconds": {"type": "integer", "minimum": 1, "maximum": 10},
+    }),
+    run=_recording("wait", _wait),
+    read_only=True,
+)
+
+
+#: The whole vocabulary. Count it with `len(TOOLS_V0)` — never write the number down,
+#: because a list and a hard-coded count drift and the SDK's `allowed_tools` assertion
+#: is the thing that would then be quietly wrong (§D8).
+TOOLS_V0: tuple[ToolSpec, ...] = (
+    LOOK,
+    WALK_TO,
+    WALK,
+    SAY,
+    USE,
+    POPUP_REQUEST,
+    POPUP_SELECT,
+    PICK_UP,
+    DROP_INTO,
+    DROP_AT,
+    WAIT,
+)
+
+TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in TOOLS_V0)
+
+
+def by_name(name: str) -> ToolSpec:
+    """Look one up. Raises `KeyError` — a name that is not here is a bug, not input."""
+    for spec in TOOLS_V0:
+        if spec.name == name:
+            return spec
+    raise KeyError(name)

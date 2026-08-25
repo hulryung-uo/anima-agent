@@ -102,12 +102,23 @@ def test_sync_check_agrees_the_tree_derives_from_source_plus_patches():
 
 def test_sync_is_idempotent():
     """Running it twice must change nothing — otherwise `--check` is only ever true
-    immediately after a run, and the check is worthless."""
+    immediately after a run, and the check is worthless.
+
+    The manifest is restored afterwards. Running the script rewrites `anima2_sha` to
+    whatever anima2's HEAD is right now, and a test that leaves the working tree dirty
+    is a landmine: the next person to stage their own work picks up a re-vendor they
+    never asked for.
+    """
     _requires_anima2()
-    before = {p: p.read_bytes() for p in (REPO / "anima_agent" / "anima2").glob("*.py")}
-    subprocess.run([sys.executable, str(SYNC_SCRIPT)], check=True, capture_output=True,
-                   cwd=REPO)
-    assert {p: p.read_bytes() for p in (REPO / "anima_agent" / "anima2").glob("*.py")} == before
+    sources = sorted((REPO / "anima_agent" / "anima2").glob("*.py"))
+    before = {p: p.read_bytes() for p in sources}
+    manifest_before = VENDORED_JSON.read_bytes()
+    try:
+        subprocess.run([sys.executable, str(SYNC_SCRIPT)], check=True,
+                       capture_output=True, cwd=REPO)
+        assert {p: p.read_bytes() for p in sources} == before
+    finally:
+        VENDORED_JSON.write_bytes(manifest_before)
 
 
 # --- patch 1: the skills imports ------------------------------------------------

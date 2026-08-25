@@ -395,7 +395,7 @@ def test_an_omitted_amount_lifts_the_whole_stack(world):
     _, loop = world()
     outcome = run(loop, PickUpActivity(GOLD_SERIAL))
     assert outcome.kind == "done"
-    assert outcome.text == f"lifted {GOLD} x250 onto your cursor"
+    assert outcome.text == f"lifted {GOLD} gold x250 onto your cursor"
     assert loop.snapshot().held.amount == 250
 
 
@@ -404,7 +404,7 @@ def test_a_partial_lift_names_the_serial_of_what_was_left(world):
     the only way the model can act on the half it did not take."""
     _, loop = world()
     outcome = run(loop, PickUpActivity(GOLD_SERIAL, 100))
-    assert outcome.text.startswith("lifted 100 of 250: remaining 150 is now 0x")
+    assert outcome.text.startswith("lifted 100 of 250: remaining 150 gold is now 0x")
     assert outcome.text.endswith(f"in backpack {PACK}")
     assert loop.snapshot().held.amount == 100
 
@@ -412,7 +412,7 @@ def test_a_partial_lift_names_the_serial_of_what_was_left(world):
 def test_an_amount_larger_than_the_stack_is_clamped(world):
     _, loop = world()
     outcome = run(loop, PickUpActivity(GOLD_SERIAL, 9999))
-    assert outcome.text == f"lifted {GOLD} x250 onto your cursor"
+    assert outcome.text == f"lifted {GOLD} gold x250 onto your cursor"
 
 
 def test_a_full_cursor_refuses_a_second_lift(world):
@@ -471,7 +471,7 @@ def test_gold_lands_in_an_open_box(world):
     run(loop, PickUpActivity(GOLD_SERIAL))
     outcome = run(loop, DropIntoActivity(BOX_SERIAL))
     assert outcome.kind == "done"
-    assert outcome.text == f"{GOLD} x250 is now in bank box {BOX}"
+    assert outcome.text == f"{GOLD} gold x250 is now in bank box {BOX}"
     assert loop.snapshot().held is None
 
 
@@ -503,7 +503,7 @@ def test_a_merge_still_counts_as_arrival(world):
     outcome = run(loop, DropIntoActivity(BOX_SERIAL))
 
     assert outcome.kind == "done"
-    assert outcome.text == f"{GOLD} x250 is now in bank box {BOX}"
+    assert outcome.text == f"{GOLD} gold x250 is now in bank box {BOX}"
     assert loop.snapshot().held is None, "the cursor clears on the total, not the serial"
     assert next(i for i in loop.snapshot().obs.items if i.serial == 0x0B01).amount == 290
 
@@ -555,7 +555,7 @@ def test_a_bag_inside_the_pack_is_a_legal_target(world):
     run(loop, PickUpActivity(GOLD_SERIAL))
     outcome = run(loop, DropIntoActivity(0x0D01))
     assert outcome.kind == "done"
-    assert outcome.text == f"{GOLD} x250 is now in 0x00000D01"
+    assert outcome.text == f"{GOLD} gold x250 is now in 0x00000D01"
 
 
 # --- drop_at ----------------------------------------------------------------------------------
@@ -566,7 +566,7 @@ def test_drop_at_defaults_to_your_own_tile(world):
     run(loop, PickUpActivity(GOLD_SERIAL))
     outcome = run(loop, DropAtActivity())
     assert outcome.kind == "done"
-    assert outcome.text == f"{GOLD} x250 is now on the ground at (100,100)"
+    assert outcome.text == f"{GOLD} gold x250 is now on the ground at (100,100)"
 
 
 def test_drop_at_refuses_a_tile_out_of_reach(world):
@@ -597,10 +597,11 @@ def test_say_bank_out_of_earshot_names_the_distance(world):
         return (BANKER_SERIAL, chebyshev(snap.obs.player.pos, mobile.pos))
 
     _, loop = world()
-    outcome = run(loop, say_activity("bank", nearest_banker=nearest))
+    outcome = run(loop, say_activity("bank", nearest=nearest))
     assert outcome.kind == "no_change"
     assert outcome.text == ('said "bank". no keyword response within 2 ticks '
-                            "(banker 18 tiles away; keywords need ≤12)")
+                            f"(nearest mobile {BANKER} is 18 tiles away; "
+                            "keywords need ≤12)")
 
 
 def test_use_on_something_inert_reports_nothing_changed(world):
@@ -652,16 +653,15 @@ def test_looks_result_is_the_report_and_nothing_else(world):
 # --- the shared helpers ---------------------------------------------------------------------------
 
 
-def test_the_item_label_hook_produces_the_spec_wording(world):
-    """`obs/labels.py` installs this and the lines read exactly as §7 writes them.
-    Until then an item is its serial and amount, which is unambiguous if drier."""
-    _, loop = world()
-    act.set_item_label(lambda item: "gold" if item.graphic == GOLD_GRAPHIC else "")
-    try:
-        outcome = run(loop, PickUpActivity(GOLD_SERIAL))
-        assert outcome.text == f"lifted {GOLD} gold x250 onto your cursor"
-    finally:
-        act.set_item_label(None)
+def test_items_are_named_from_the_reports_own_table(world):
+    """One table, so a lift that says `gold` and a report line that says `gold` cannot
+    disagree — and an art nobody named keeps its number rather than vanishing."""
+    body, loop = world()
+    body.items[0x0C01] = ItemView(serial=0x0C01, graphic=0x1BF2, amount=3,
+                                  pos=Position(100, 100, 0), container=None, layer=0,
+                                  distance=0)
+    outcome = run(loop, PickUpActivity(0x0C01))
+    assert outcome.text == "lifted 0x00000C01 item 0x1BF2 x3 onto your cursor"
 
 
 def test_ticks_for_converts_a_second_budget_to_the_bodys_clock():

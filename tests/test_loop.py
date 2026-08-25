@@ -394,6 +394,6 @@ def test_walking_through_the_loop_still_closes_the_bank_box(bank_world):
     loop = run_loop(body)
     try:
         loop.submit(Walker(n=1)).result(timeout=2)
-        assert loop.snapshot().bank.closed_reason == "walk"
+        assert loop.snapshot().bank.closed_reason == "walked"
     finally:
         loop.stop(2)

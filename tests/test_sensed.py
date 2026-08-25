@@ -108,7 +108,7 @@ def test_the_box_being_visible_is_not_the_box_being_open(bank_world):
     s.observe()
     snap = s.snapshot()
     assert snap.bank.box_serial == BOX_SERIAL, "still visible"
-    assert snap.bank.closed_reason == "walk"
+    assert snap.bank.closed_reason == "walked"
     assert not bank_is_open(snap.bank)
 
 
@@ -137,7 +137,7 @@ def test_walking_closes_the_box_the_moment_the_walk_is_SENT(bank_world):
     s = sensed(bank_world(banker_at=(110, 100), wall={(100, 99)}))
     open_the_box(s)
     s.act(Walk(dir=0))          # north, into the wall: no movement at all
-    assert s.snapshot().bank.closed_reason == "walk"
+    assert s.snapshot().bank.closed_reason == "walked"
 
 
 def test_a_walk_to_closes_it_too(bank_world):

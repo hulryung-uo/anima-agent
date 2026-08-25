@@ -140,7 +140,9 @@ class SensedBody:
         """
         if isinstance(action, (Walk, WalkTo)):
             with self._lock:
-                self.bank.closed_reason = "walk"
+                # Past tense on purpose: the report renders this as
+                # "visible but CLOSED since you {closed_reason}" (§6).
+                self.bank.closed_reason = "walked"
         self.body.act(action)
 
     def cancel_route(self) -> None:

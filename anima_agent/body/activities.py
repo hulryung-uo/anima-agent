@@ -16,10 +16,11 @@ The phrasing of every `Outcome.text` is fixed by §7's table: the report rendere
 the tool layer quote these strings, so changing one is a change to what the model
 reads. Serials always render `0x%08X` (§6).
 
-Naming is a seam, not a rule: `set_item_label` lets `obs/labels.py` supply "gold" for
-graphic 0x0EED once it exists. Until then an item reads as its serial and amount,
-which is unambiguous if less friendly. Popup entries need no such hook — the vendored
-`anima2.cliloc` resolves them from the shard's own string table.
+Names come from `obs/labels.py` — the same table the situation report reads, so a lift
+that says `0x00000800 gold x250` and a report line that says `gold` cannot disagree.
+That module depends on nothing but the vendored constants, so there is no layering
+problem in reaching for it and no reason for an indirection. Popup entries need no
+table at all: `anima2.cliloc` resolves them from the shard's own string file.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from ..anima2.contract import (
     WalkTo,
 )
 from ..anima2.geometry import DIRECTION_DELTAS, chebyshev, direction_toward
+from ..obs.labels import graphic_name
 from .protocols import Outcome, SensedSnapshot
 from .sensed import BANK_OPEN_PREFIX, bank_is_open, entry_text
 
@@ -109,19 +111,6 @@ def ticks_for(seconds: float, tick_s: float, *, minimum: int = 1) -> int:
 
 # --- naming ---------------------------------------------------------------------
 
-def _no_label(item: Any) -> str:
-    return ""
-
-
-_item_label: Callable[[Any], str] = _no_label
-
-
-def set_item_label(fn: Callable[[Any], str] | None) -> None:
-    """Install a graphic->name function (`obs/labels.py`). `None` restores the default."""
-    global _item_label
-    _item_label = fn or _no_label
-
-
 def hex_serial(serial: int | None) -> str:
     """§6: serials are always `0x%08X`, so the model can copy one verbatim."""
     return "0x????????" if serial is None else f"0x{serial & 0xFFFFFFFF:08X}"
@@ -130,7 +119,7 @@ def hex_serial(serial: int | None) -> str:
 def describe_item(item: Any, amount: int | None = None) -> str:
     """`0x00000800 gold x250` — serial, name if we have one, amount if it stacks."""
     count = item.amount if amount is None else amount
-    label = _item_label(item)
+    label = graphic_name(item.graphic)
     parts = [hex_serial(item.serial)]
     if label:
         parts.append(label)
@@ -688,13 +677,18 @@ class OneShot(_SettleActivity):
 
 
 def say_activity(text: str, mode: str = "normal", settle_ticks: int = 2,
-                 *, nearest_banker: Callable[[SensedSnapshot], tuple[int, int] | None] | None = None
+                 *, nearest: Callable[[SensedSnapshot], tuple[int, int] | None] | None = None
                  ) -> OneShot:
     """`say`: speak, then collect two ticks of journal (§7).
 
-    The failure line names the distance because keyword speech has a range and the
-    shard never says so — "nothing answered" and "you are too far away" look identical
-    from here unless the tool supplies the fact (§D17).
+    The failure line names a distance because keyword speech has a range and the shard
+    never says so — "nothing answered" and "you are too far away" look identical from
+    here unless the tool supplies the fact (§D17).
+
+    `nearest` returns `(serial, distance)` for the closest mobile, or `None`. It says
+    nothing about WHAT that mobile is: deciding that some NPC is a banker would be this
+    layer knowing a rule, and the useful facts — who is nearest, how far, what the range
+    is — need no such claim.
     """
 
     def describe(before: SensedSnapshot, after: SensedSnapshot) -> Outcome:
@@ -705,12 +699,12 @@ def say_activity(text: str, mode: str = "normal", settle_ticks: int = 2,
             return Outcome("done",
                            f'said "{text}". journal: ' + " | ".join(heard))
         detail = ""
-        if nearest_banker is not None:
-            found = nearest_banker(after)
+        if nearest is not None:
+            found = nearest(after)
             if found is not None:
-                _, dist = found
-                detail = (f" (banker {dist} tiles away; keywords need "
-                          f"≤{ENTRY_REACH[BANK_CLILOC]})")
+                serial, dist = found
+                detail = (f" (nearest mobile {hex_serial(serial)} is {dist} tiles away; "
+                          f"keywords need ≤{ENTRY_REACH[BANK_CLILOC]})")
         return Outcome(
             "no_change",
             f'said "{text}". no keyword response within {settle_ticks} ticks{detail}')
@@ -958,7 +952,7 @@ class PickUpActivity(_SettleActivity):
             return Outcome("done",
                            f"lifted {self.want} of {self.item.amount}: "
                            f"{remainder} left behind", {"amount": self.want})
-        label = _item_label(rest)
+        label = graphic_name(rest.graphic)
         return Outcome(
             "done",
             f"lifted {self.want} of {self.item.amount}: remaining {rest.amount} "
