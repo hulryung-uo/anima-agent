@@ -1,0 +1,79 @@
+{
+  "anima2_sha": "d60e251d603ea52fbb2ec00559a2b80aa6614711",
+  "source": "anima2/anima2",
+  "generator": "scripts/sync_anima2.py",
+  "files": [
+    "body.py",
+    "cliloc.py",
+    "contract.py",
+    "control.py",
+    "geometry.py",
+    "ipc_body.py",
+    "live_common.py",
+    "mock_body.py",
+    "obsview.py"
+  ],
+  "test_files": [
+    "fake_agent.py",
+    "test_contract.py",
+    "test_ipc_body_protocol.py",
+    "test_mock_body.py"
+  ],
+  "hand_written": [
+    "__init__.py",
+    "constants.py",
+    "spots.py",
+    "mock_ext.py"
+  ],
+  "patches": [
+    {
+      "id": 1,
+      "summary": "skills.{market,harvest,hunt,craft} imports rewritten to .constants",
+      "files": [
+        "mock_body.py",
+        "obsview.py"
+      ]
+    },
+    {
+      "id": 2,
+      "summary": "ipc_body: bridge path (ANIMA_BRIDGE + parents[3]), spawn(data_dir=, stderr=) on IpcBody/ResilientIpcBody/GmControl, ResilientIpcBody.set_deadline passthrough, observe(terrain_radius=6)",
+      "files": [
+        "ipc_body.py",
+        "control.py"
+      ]
+    },
+    {
+      "id": 3,
+      "summary": "contract.JournalEntry gains display/affix/affix_prepend",
+      "files": [
+        "contract.py"
+      ]
+    },
+    {
+      "id": 4,
+      "summary": "contract.Observation gains terrain",
+      "files": [
+        "contract.py"
+      ]
+    },
+    {
+      "id": 5,
+      "summary": "contract.Say gains mode (omitted from to_dict when normal)",
+      "files": [
+        "contract.py"
+      ]
+    },
+    {
+      "id": 6,
+      "summary": "mock extensions live in the hand-written mock_ext.py (RoutedMockBody), not in the vendored mock_body.py",
+      "files": []
+    },
+    {
+      "id": 7,
+      "summary": "copied tests: absolute anima2.* imports rewritten to anima_agent.anima2.*",
+      "files": [
+        "tests"
+      ]
+    }
+  ]
+}
