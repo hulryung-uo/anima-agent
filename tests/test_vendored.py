@@ -75,8 +75,11 @@ def test_vendored_json_records_a_real_anima2_commit(manifest):
 def test_the_manifest_lists_every_file_and_every_patch(manifest):
     assert manifest["files"] == sorted([
         "body.py", "cliloc.py", "contract.py", "control.py", "geometry.py",
-        "ipc_body.py", "live_common.py", "mock_body.py", "obsview.py"])
-    assert [p["id"] for p in manifest["patches"]] == [1, 2, 3, 4, 5, 6, 7]
+        "ipc_body.py", "live_common.py", "mock_body.py", "obsview.py",
+        # Phase 1's addition (PHASE1-IMPL §1.1 patch 9): the static-map reader the
+        # warrior staging asks whether the ground under a shop leg is ground.
+        "uomap.py"])
+    assert [p["id"] for p in manifest["patches"]] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert "__init__.py" in manifest["hand_written"], (
         "anima2's own __init__ imports agent/cognition — it must never be copied")
 

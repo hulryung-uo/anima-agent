@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Vendor the nine anima2 modules this project builds on, patched, deterministically.
+"""Vendor the ten anima2 modules this project builds on, patched, deterministically.
 
 POC-IMPL §3. The alternative — importing `anima2` as a dependency — was rejected in
 §D10: the modules we want (`contract`, `mock_body`, `obsview`, ...) drag in
 `skills/*`, `agent`, `cognition` and the whole rule engine this project exists to
-replace. So we copy nine files, rewrite the handful of lines that reach into
-`skills`, and apply six more patches that the agent needs and anima2 does not.
+replace. So we copy ten files, rewrite the handful of lines that reach into
+`skills`, and apply ten more patches that the agent needs and anima2 does not.
+
+Patches 8-11 are Phase 1's (PHASE1-IMPL §1.1): the combat half of the observation
+that the bridge has always sent and this contract never parsed, the static-map
+reader the warrior staging needs, the starter-gold provenance rule, and the three
+`MockBody` fields `CombatMockBody` builds a fight on top of.
 
 The point of a *script* rather than a one-time copy is `--check`: the vendored tree
 is derived, so drift between it and the upstream source is a defect a test can catch
@@ -52,6 +57,11 @@ MODULES = [
     "control.py",
     "live_common.py",
     "cliloc.py",
+    # PATCH 9. Phase 1's staging needs `land_walkable`/`walkable_run`/
+    # `find_warrior_stand` to ask whether the ground under a shop leg is ground at
+    # all (PHASE1-IMPL §1.1, §8.1). The module imports nothing from `skills`, so it
+    # comes across whole; only its data root is patched.
+    "uomap.py",
 ]
 
 #: anima2 tests that come along, because the schema-31 lock is these tests rather
@@ -111,6 +121,13 @@ PATCHES = [
              "not in the vendored mock_body.py", []),
     Patch(7, "copied tests: absolute anima2.* imports rewritten to anima_agent.anima2.*",
           ["tests"]),
+    Patch(8, "contract: DamageEvent/BuffView, and Observation gains war/combatant/"
+             "recent_damage/buffs", ["contract.py"]),
+    Patch(9, "uomap: the client-data root honours ANIMA_UO_DATA", ["uomap.py"]),
+    Patch(10, "live_common gains life_runner.enforce_gold_provenance, verbatim",
+          ["live_common.py"]),
+    Patch(11, "mock_body.MockBody exposes war/recent_damage/pending_target",
+          ["mock_body.py"]),
 ]
 
 
@@ -511,7 +528,299 @@ class Say(Action):
         where=where,
         patch=5,
     )
+    return patch_contract_combat(text)
+
+
+# --- patch 8: the combat half of an observation ---------------------------------
+
+
+def patch_contract_combat(text: str) -> str:
+    """`war` / `combatant` / `recent_damage` / `buffs` on `Observation`.
+
+    The bridge has been sending all four since schema 17 or earlier
+    (`anima-contract-json/src/lib.rs:650,669,671,683`) and this dataclass has never
+    parsed them, so a brain reading only `Observation` could not tell whether it was
+    in war mode, who it was swinging at, or that anything had hit it. Nothing on the
+    Rust side changes for Phase 1 — this patch is the whole of it (PHASE1-IMPL §0).
+
+    `recent_damage` is a list of `DamageEvent(seq, serial, amount)` meaning **`serial`
+    took `amount` HP** — the 0x0B packet's own sense, per `anima_core::World::
+    push_damage`. It is NOT "who hit me": a hit on us arrives with OUR serial. The
+    buffer is the full capped ring every poll, not a delta, so a consumer dedupes on
+    the monotonic `seq`.
+    """
+    where = "contract.py"
+    text = sub(
+        text,
+        '''@dataclass
+class Observation:
+    """A perception snapshot. ``mobiles`` and ``items`` are sorted by distance."""''',
+        '''@dataclass
+class DamageEvent:
+    """One 0x0B damage event: **`serial` took `amount` HP** at monotonic `seq`.
+
+    VENDORED PATCH 8. The direction is the trap: the packet names the mobile that was
+    HURT, not the one that swung, so a hit taken by the player arrives as
+    `(seq, player_serial, amount)`. Attribution to an attacker is the reader's job
+    (`Observation.combatant` and who is standing next to you), not this field's.
+
+    `seq` comes from `anima_core::World::damage_seq` and only ever grows within one
+    bridge process; every observation carries the whole capped ring rather than a
+    delta, so a consumer accumulates by `seq` and resets the cursor on a reconnect.
+    """
+
+    seq: int
+    serial: int
+    amount: int
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> DamageEvent:
+        return cls(
+            seq=int(d.get("seq", 0)),
+            serial=int(d.get("serial", 0)),
+            amount=int(d.get("amount", 0)),
+        )
+
+
+@dataclass
+class BuffView:
+    """One buff/debuff icon, exactly the three keys `lib.rs::buff_json` sends.
+
+    VENDORED PATCH 8. `icon` is the `BuffIconType` id off the wire and the upsert
+    key; `name` is anima-core's short English fallback (the real name lives in a
+    cliloc this side would have to resolve); `dur` is the server's duration in
+    seconds, `0` meaning no timer. The richer cliloc fields on the Rust struct are
+    deliberately not mirrored — nothing here reads them, and a field this side never
+    fills is a field that will one day be believed.
+    """
+
+    icon: int = 0
+    name: str = ""
+    dur: int = 0
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> BuffView:
+        return cls(
+            icon=int(d.get("icon", 0)),
+            name=d.get("name", ""),
+            dur=int(d.get("dur", 0)),
+        )
+
+
+@dataclass
+class Observation:
+    """A perception snapshot. ``mobiles`` and ``items`` are sorted by distance."""''',
+        where=where,
+        patch=8,
+    )
+    text = sub(
+        text,
+        """    terrain: dict | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> Observation:""",
+        """    terrain: dict | None = None
+    # VENDORED PATCH 8 (PHASE1-IMPL §1.1). Four keys the bridge has always sent and
+    # this contract dropped on the floor.
+    # `war`: our own war mode — the server only swings while it is on, so a brain
+    # that cannot see it cannot explain why its `Attack` did nothing (`lib.rs:670`).
+    # `combatant`: the serial we are currently fighting, `None` when not fighting
+    # (`lib.rs:672`).
+    # `recent_damage`: the capped 0x0B ring, oldest first — `serial` TOOK `amount`
+    # (`lib.rs:604-608`). Dedupe on `seq`; this is the whole buffer, not a delta.
+    # `buffs`: the buff/debuff icon bar (`lib.rs:650`), which is how poison is
+    # visible at all — `PlayerView.poisoned` is a coarse boolean.
+    war: bool = False
+    combatant: int | None = None
+    recent_damage: list[DamageEvent] = field(default_factory=list)
+    buffs: list[BuffView] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> Observation:""",
+        where=where,
+        patch=8,
+    )
+    text = sub(
+        text,
+        """            terrain=d.get("terrain"),
+        )""",
+        """            terrain=d.get("terrain"),
+            war=bool(d.get("war", False)),
+            combatant=d.get("combatant"),
+            recent_damage=[DamageEvent.from_dict(x) for x in d.get("recent_damage", [])],
+            buffs=[BuffView.from_dict(b) for b in d.get("buffs", [])],
+        )""",
+        where=where,
+        patch=8,
+    )
     return text
+
+
+# --- patch 9: the static map reader --------------------------------------------
+
+
+def patch_uomap(text: str) -> str:
+    """One line: where the client data lives.
+
+    anima2 hardcodes `~/dev/uo/uo-resource`, which is right on the one machine that
+    repo has ever run on and wrong everywhere else — and this module is the only
+    vendored file that reads the UO install at all, so a missing directory here is a
+    `FileNotFoundError` from deep inside a staging call rather than a legible skip.
+    `ANIMA_UO_DATA` is the same escape hatch patch 2 gave the bridge path: stop
+    guessing, and let a test or a CI runner say where the `.mul` files are.
+
+    Read once at import, and the module-level name stays the only reference, so a
+    test that wants a different root sets `uomap.UO_DATA` (and clears
+    `uomap._tiledata_raw`, which is a cache of one file's bytes).
+    """
+    return sub(
+        text,
+        '''import struct
+from dataclasses import dataclass
+from pathlib import Path
+
+UO_DATA = Path.home() / "dev" / "uo" / "uo-resource"''',
+        """import os
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+
+# VENDORED PATCH 9 (PHASE1-IMPL §1.1): `ANIMA_UO_DATA` first, then anima2's own
+# default. `tiledata.mul`, `map0LegacyMUL.uop` and `staidx0/statics0.mul` are all
+# read from here, and `land_walkable` is load-bearing — it is what stops the warrior
+# staging from putting a shop leg in a lake (`uomap.land_walkable`'s own docstring).
+UO_DATA = Path(os.environ.get("ANIMA_UO_DATA")
+               or Path.home() / "dev" / "uo" / "uo-resource")""",
+        where="uomap.py",
+        patch=9,
+    )
+
+
+# --- patch 10: starter-gold provenance -----------------------------------------
+
+
+def extract_function(text: str, name: str, *, where: str, patch: int) -> str:
+    """The exact source lines of a top-level `def name`, docstring and all.
+
+    Read out of the file rather than retyped, because patch 10's whole claim is
+    "verbatim": a hand-copied body would drift from `life_runner.py` silently and
+    `--check` would keep saying the tree is clean.
+    """
+    tree = ast.parse(text)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            lines = text.splitlines()
+            return "\n".join(lines[node.lineno - 1:node.end_lineno])
+    raise PatchError(f"patch {patch}: {where} has no top-level `def {name}`")
+
+
+def patch_live_common(text: str, source_root: Path) -> str:
+    """Bring `life_runner.enforce_gold_provenance` across, next to `wipe_area`.
+
+    PHASE1-IMPL §1.1 patch 10. `life_runner.py` itself is NOT vendorable — it imports
+    `capabilities`, `obsview`, and the whole `LifeSpec`/`LifeRunner` harness, which is
+    the brain this project replaces — but the twelve lines that delete a fresh
+    account's starter coins are a staging step, not a rule, and §8.1 step 7 runs them
+    before any seed is granted. Without it a day that banks the account's own arrival
+    gold reports it as earned; anima2 shipped exactly that readout once (a carpenter
+    "earned" 940) and it is the reason the function exists at all.
+
+    It lands beside `wipe_area` because that is the other thing every staged scenario
+    does to the world before an agent sees it, and because `live_common` is already
+    the module holding the shared staging conventions.
+    """
+    where = "live_common.py"
+    body = extract_function(
+        (source_root / "anima2" / "life_runner.py").read_text(encoding="utf-8"),
+        "enforce_gold_provenance", where="life_runner.py", patch=10)
+    text = sub(
+        text,
+        """from .contract import Action, Observation
+from .control import GmControl""",
+        """from .constants import BACKPACK_LAYER, GOLD_GRAPHIC
+from .contract import Action, Observation
+from .control import GmControl""",
+        where=where,
+        patch=10,
+    )
+    return sub(
+        text,
+        """    wipe_bounds(gm, cx - radius, cy - radius, cx + radius, cy + radius, z)
+
+
+def print_gate_verdict(""",
+        """    wipe_bounds(gm, cx - radius, cy - radius, cx + radius, cy + radius, z)
+
+
+# VENDORED PATCH 10: copied verbatim from anima2 `life_runner.py` by
+# `scripts/sync_anima2.py::patch_live_common`, which reads the source rather than
+# retyping it. `BACKPACK_LAYER`/`GOLD_GRAPHIC` come from `.constants` here, the same
+# rewrite patch 1 makes everywhere else.
+""" + body + """
+
+
+def print_gate_verdict(""",
+        where=where,
+        patch=10,
+    )
+
+
+# --- patch 11: the mock's combat surface ---------------------------------------
+
+
+def patch_mock_body(text: str) -> str:
+    """Three fields `CombatMockBody` needs `MockBody` to own.
+
+    PHASE1-IMPL §1.1 patch 11. They go in the vendored file rather than the subclass
+    because `observe()` is where they have to reach the `Observation`, and overriding
+    `observe()` to re-do the whole snapshot in `mock_ext.py` would fork the one method
+    every existing `MockBody` fixture depends on. Everything ABOVE these three — the
+    creatures, the corpses, the bandage timer — stays in `mock_ext.py` under patch 6.
+
+    All three are inert by default, so every anima2 `MockBody` fixture observes
+    exactly what it observed before.
+    """
+    where = "mock_body.py"
+    text = sub(
+        text,
+        """    #: Every action the agent asked for, in order — the mock's only way to prove a
+    #: repair was actually ATTEMPTED rather than merely decided.
+    actions: list = field(default_factory=list)""",
+        """    #: Every action the agent asked for, in order — the mock's only way to prove a
+    #: repair was actually ATTEMPTED rather than merely decided.
+    actions: list = field(default_factory=list)
+    # VENDORED PATCH 11 (PHASE1-IMPL §1.1, §7). The three observation slots a fight
+    # needs, owned here because `observe()` below is the only place they can be put
+    # on an `Observation`. `CombatMockBody` in `mock_ext.py` drives them; on their
+    # own they are inert and every existing fixture sees what it saw before.
+    #: War mode. The server only swings while this is on, so `attack` has to be able
+    #: to turn it on and read back that it did.
+    war: bool = False
+    #: The 0xB damage ring, as `contract.DamageEvent` — `serial` TOOK `amount`.
+    recent_damage: list = field(default_factory=list)
+    #: An outstanding target cursor (`contract.TargetCursor`), `None` when the server
+    #: is not waiting on one. A bandage is a two-packet move and the second packet
+    #: has nothing to answer without this.
+    pending_target: object | None = None""",
+        where=where,
+        patch=11,
+    )
+    return sub(
+        text,
+        """        return Observation(player=self.player, mobiles=mobiles, items=items,
+                           new_journal=new, gumps=list(self.gumps),
+                           shop_buy=self.shop_buy, shop_sell=self.shop_sell,
+                           popup=self.popup)""",
+        """        return Observation(player=self.player, mobiles=mobiles, items=items,
+                           new_journal=new, gumps=list(self.gumps),
+                           shop_buy=self.shop_buy, shop_sell=self.shop_sell,
+                           popup=self.popup,
+                           # VENDORED PATCH 11.
+                           war=self.war, pending_target=self.pending_target,
+                           recent_damage=list(self.recent_damage))""",
+        where=where,
+        patch=11,
+    )
 
 
 # --- patch 7 + the AST filter --------------------------------------------------
@@ -662,6 +971,12 @@ def build(source_root: Path) -> dict[Path, str]:
             text = patch_control(text)
         if name == "contract.py":
             text = patch_contract(text)
+        if name == "uomap.py":
+            text = patch_uomap(text)
+        if name == "live_common.py":
+            text = patch_live_common(text, source_root)
+        if name == "mock_body.py":
+            text = patch_mock_body(text)
         applied = _patches_for(name)
         banner = BANNER.format(
             name=name, patches=", ".join(str(i) for i in applied) if applied else "none")

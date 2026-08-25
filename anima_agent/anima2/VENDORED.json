@@ -11,7 +11,8 @@
     "ipc_body.py",
     "live_common.py",
     "mock_body.py",
-    "obsview.py"
+    "obsview.py",
+    "uomap.py"
   ],
   "test_files": [
     "fake_agent.py",
@@ -73,6 +74,34 @@
       "summary": "copied tests: absolute anima2.* imports rewritten to anima_agent.anima2.*",
       "files": [
         "tests"
+      ]
+    },
+    {
+      "id": 8,
+      "summary": "contract: DamageEvent/BuffView, and Observation gains war/combatant/recent_damage/buffs",
+      "files": [
+        "contract.py"
+      ]
+    },
+    {
+      "id": 9,
+      "summary": "uomap: the client-data root honours ANIMA_UO_DATA",
+      "files": [
+        "uomap.py"
+      ]
+    },
+    {
+      "id": 10,
+      "summary": "live_common gains life_runner.enforce_gold_provenance, verbatim",
+      "files": [
+        "live_common.py"
+      ]
+    },
+    {
+      "id": 11,
+      "summary": "mock_body.MockBody exposes war/recent_damage/pending_target",
+      "files": [
+        "mock_body.py"
       ]
     }
   ]
