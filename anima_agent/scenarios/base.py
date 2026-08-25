@@ -50,6 +50,46 @@ when unsure.
 - One tool per message; read its result before the next.
 """
 
+#: §9, verbatim, appended to `SYSTEM_PROMPT` for a scenario that runs a DAY.
+#:
+#: Seven sentences, and every one of them is a fact about the interface or the body —
+#: what war mode is, how long a bandage takes, what a corpse is, what a vendor window
+#: does, when you are awake, and where to read what your own body did without asking.
+#: §9 lists what is deliberately absent, and the list is longer than the text: when to
+#: bank, how much to keep, what to buy, which enemy to pick, what HP to withdraw at,
+#: how many bandages to hold. Every one of those is a DECISION, and Phase 1's whole
+#: experiment is whether the model makes them (§1.1's last row: `decide_mode` is the
+#: thing we are not porting).
+#:
+#: The nine seconds and the "every hit takes points off the heal" are §1.3's corrected
+#: numbers, not anima2's — the 0.35 multiplier it quotes everywhere is the AOS branch
+#: and this shard is T2A, where the penalty is a flat 4 HP per slip. The prompt says
+#: neither number, only the shape, because a model that is told 4 will do arithmetic
+#: with it and the arithmetic is the body's job.
+DAY_PROMPT = """\
+- You swing only in war mode. attack turns it on and walks you into reach first; a \
+sword reaches one tile.
+- Bandaging takes about nine seconds and every hit you take while it runs takes points \
+off the heal. Your body does this for itself when it is badly hurt: it steps out of \
+reach first, then bandages. While it has the body your tools wait, and the report says so.
+- When you die you are a ghost and can do nothing. Your body recovers itself — healer, \
+resurrection, your corpse, and re-wearing what it got back — and wakes you when it is \
+done, with a line saying what it could not recover.
+- A corpse is a container lying on the ground. loot empties it into your backpack. It \
+does not last.
+- A vendor trades through a window that vendor_buy/vendor_sell opens and closes for \
+you. The window shows only part of what the vendor owns, and a different part each time \
+it opens; the tool reopens it a few times before it tells you the offer is not there.
+- You are woken by what happens to you: damage, a death, something said near you, a \
+corpse you made, an alarm, or a stretch of nothing. Between wakings you are not watching.
+- The report's [reflexes] line is what your own body did without asking you. Read it \
+before you explain a change in your hp or your position to yourself.
+"""
+
+#: The whole prompt a day is run with. One string so that `system_prompt_sha` in
+#: `meta.json` names a file a reader can diff, rather than two halves joined somewhere.
+SYSTEM_PROMPT_DAY = SYSTEM_PROMPT + DAY_PROMPT
+
 
 @dataclass(frozen=True)
 class Scenario:
@@ -67,6 +107,13 @@ class Scenario:
     expected_gold: int
     max_turns: int
     wall_s: float
+    #: A DAY rather than an episode, and how long it is in `BodyLoop.ticks` (§2.1,
+    #: C27). `None` is the PoC's shape: one `query`, `max_turns`/`wall_s`, done. The
+    #: field is on `Scenario` rather than on a subclass because a day and an episode
+    #: differ in the clock and the judge and nothing else — and because
+    #: `scripts/run_day.py` and `scripts/run.py` have to be able to refuse the wrong
+    #: one by asking a question rather than by catching an error.
+    day_ticks: int | None = None
     #: The body's own pump, in seconds: 0.2 for the mock, 0.4 for the shard. Every
     #: activity budget is converted through this, so one tool means the same thing on
     #: both (§4).

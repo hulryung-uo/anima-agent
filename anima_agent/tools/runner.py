@@ -108,6 +108,14 @@ class ToolRunner:
         # a rejection it must supplement itself (POC-IMPL §9.3).
         self.executed = 0
         self._exposed: set[str] | None = None
+        #: Set once the run is over and no tool may change the world again (§2.3).
+        #: Not the same as an empty exposure set: this one has a SENTENCE, because the
+        #: model reads the refusal and "Tool 'attack' not found" would be a lie about
+        #: why. A day's last message is sent and not waited for, and anything the model
+        #: does after the clock ran out must not reach the body — otherwise the verdict
+        #: is taken on a world the benchmark did not pay for (measured on run d-m2,
+        #: where a `drop_into` landed 334 gold three ticks past the end of the day).
+        self._closed_reason: str | None = None
         self._lock = threading.Lock()
 
     # -- exposure gate (PLAN §13.4: staged tool unlocking; the PoC exposes all) --
@@ -126,8 +134,27 @@ class ToolRunner:
 
     # -- dispatch ------------------------------------------------------------
 
+    def close(self, reason: str) -> None:
+        """Refuse every further tool call, with `reason` as the answer. Idempotent."""
+        self._closed_reason = reason
+
     def dispatch(self, name: str, args: dict[str, Any] | None) -> ToolResult:
         args = dict(args or {})
+        if self._closed_reason is not None:
+            # `refused`, not an error: the world said no, the harness did not break
+            # (§7). The row is still written — a call made after the end of the day is
+            # a fact about the run.
+            with self._lock:
+                idx = self.tool_call_idx
+                self.tool_call_idx += 1
+                self._log_row(
+                    tool_call_idx=idx, tool_name=name, tool_input=args,
+                    obs_before=None, report_before=self.last_report_text,
+                    result_text=self._closed_reason, ok=True, outcome_kind="refused",
+                    judge_value_after=None, judge_passed_after=None,
+                    duration_ms=0, journal_during=[])
+            return ToolResult(ok=True, text=self._closed_reason,
+                              outcome=Outcome("refused", self._closed_reason))
         spec = self.tools.get(name)
         if spec is None or name not in self.exposed_names:
             # Same phrasing the SDK uses for an unknown tool, so both paths match.

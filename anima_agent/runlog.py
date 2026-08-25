@@ -5,6 +5,13 @@ written by :class:`~anima_agent.tools.runner.ToolRunner` (one row per tool call)
 and ``turns.jsonl`` by the backend (one row per model call). ``meta.json`` is
 merged, never overwritten wholesale, so late facts (stop reason, verdict, usage)
 can be added as they are learned.
+
+Phase 1 adds a third, ``day.jsonl``, written by the day controller — one row per
+WAKE (PHASE1-IMPL §8.3). It is a separate file rather than more columns on
+``tool_calls.jsonl`` on purpose (C21): the PoC's row shape has to stay exactly
+what it was, so that a Phase 0 run and a Phase 1 run can be read side by side, and
+a wake is not a tool call anyway — most wakes contain several, and some contain
+none at all.
 """
 
 from __future__ import annotations
@@ -57,6 +64,10 @@ class RunLogger:
     def turns_path(self) -> Path:
         return self.path("turns.jsonl")
 
+    @property
+    def day_path(self) -> Path:
+        return self.path("day.jsonl")
+
     # -- writers -------------------------------------------------------------
 
     def meta(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -88,6 +99,17 @@ class RunLogger:
         """One row of ``turns.jsonl`` (written by the backend, one per model call)."""
         row = {"run_id": self.run_id, "ts": _now_iso(), **record}
         self._append(self.turns_path, row)
+        return row
+
+    def day(self, record: dict[str, Any]) -> dict[str, Any]:
+        """One row of ``day.jsonl`` (written by the day controller, one per wake).
+
+        What §8.3 asks a day to leave behind that neither of the other two files can
+        say: which event woke the model, what the wake cost, how full the context was
+        when it started, and what the world was worth at that moment.
+        """
+        row = {"run_id": self.run_id, "ts": _now_iso(), **record}
+        self._append(self.day_path, row)
         return row
 
     def write_text(self, name: str, text: str) -> Path:

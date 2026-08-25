@@ -27,6 +27,7 @@ that opens menus and a tool that drops things, and the order is the model's prob
 from __future__ import annotations
 
 import concurrent.futures
+import threading
 from typing import Any
 
 from ..anima2.geometry import chebyshev
@@ -67,7 +68,7 @@ SAY_SETTLE_TICKS = 2
 
 # --- assembly -------------------------------------------------------------------------
 
-def make_report_fn(loop: Any):
+def make_report_fn(loop: Any, *, watchers: Any = None, day_fn: Any = None):
     """The `report_fn` a `ToolRunner` is built with: render, then mark the journal read.
 
     Two jobs in one place because they are the same job. The report's
@@ -78,16 +79,37 @@ def make_report_fn(loop: Any):
 
     The previous snapshot is kept for the same reason: the report's `+`/`-` deltas are
     "since the model last looked", which is exactly one render ago.
+
+    **Two threads call this in Phase 1** (§6, C25). The tool worker renders the report
+    that rides on a tool result, and the day controller renders the one that rides on a
+    wake message. Both advance the same journal cursor and both read and replace the
+    same `prev`, so without the lock a wake and a tool result interleaved would show the
+    same journal line twice or drop it entirely, and one of the two `+`/`-` blocks would
+    be a delta against a snapshot the model never saw. Render and advance are therefore
+    one critical section — not two locks, because they are not two facts.
+
+    `watchers` (a `WatcherBoard`) and `day_fn` (`() -> DayStatus`) are the day's two
+    extra sections. `day_fn` is a callable rather than a value because a `DayStatus` is
+    a tick and a score, and both have moved by the time the next report renders.
     """
     state: dict[str, Any] = {"prev": None}
     sensed = getattr(loop, "sensed", None)
+    lock = threading.Lock()
 
     def report_fn(snapshot: Any) -> str:
-        text = report_mod.SituationReport.render(snapshot, prev=state["prev"])
-        state["prev"] = snapshot
-        if sensed is not None:
-            sensed.advance_cursor()
-        return text
+        day = None
+        if day_fn is not None:
+            try:
+                day = day_fn()
+            except Exception:  # a broken [day] line must not fail a tool call
+                day = None
+        with lock:
+            text = report_mod.SituationReport.render(
+                snapshot, prev=state["prev"], watchers=watchers, day=day)
+            state["prev"] = snapshot
+            if sensed is not None:
+                sensed.advance_cursor()
+            return text
 
     return report_fn
 

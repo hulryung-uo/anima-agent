@@ -92,3 +92,31 @@ def baseline(obs: Any, expected_gold: int) -> Verdict:
         problems.append(f"bank box 0x{box:08X} already visible")
     return Verdict(passed=not problems, banked=banked, carried=carried, box=box,
                    reason="; ".join(problems))
+
+
+def bank_deposit_min(obs: Any, *, min_gold: int = 1) -> Verdict:
+    """`bank_deposit` without the `carried == 0` clause — Phase 1's judge (C9).
+
+    The PoC's episode was "take this pile to the box and come back empty", so a
+    partial deposit had to fail: `carried == 0` is what caught §D2's amount bug. A
+    warrior's day is the opposite shape. It kills, loots, buys bandages and banks
+    what it does not need, and **carrying working capital is the correct state at
+    every moment of it** — a day judged by `bank_deposit` would fail on the tick the
+    next ettin died, however much was in the box.
+
+    So the clause that survives is the one the benchmark is actually about: a box of
+    ours exists and it holds at least `min_gold`. B1's pass condition is
+    `deaths == 0 and banked_final > 0` (§8.4), and this is the `banked_final > 0` half.
+    `carried` still rides along on the `Verdict` because the run log wants both
+    numbers, and because a day that ends with 2,000 in the pack and 1 in the box is a
+    finding rather than a pass, even though it passes.
+    """
+    box = obsview.bank_serial(obs)
+    banked = obsview.bank_amount(obs, GOLD_GRAPHIC)
+    carried = obsview.pack_amount(obs, GOLD_GRAPHIC)
+    passed = box is not None and banked >= min_gold
+    reason = ""
+    if not passed:
+        reason = ("no bank box in the observation" if box is None
+                  else f"banked {banked} < {min_gold}")
+    return Verdict(passed=passed, banked=banked, carried=carried, box=box, reason=reason)

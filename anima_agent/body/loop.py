@@ -161,6 +161,14 @@ class BodyLoop(threading.Thread):
         #: Phase 1 puts reflexes here, ahead of `activity.step`. Empty in the PoC — the
         #: seam is the point, so that adding one later is not a redesign.
         self.reflexes: list = list(reflexes or [])
+        #: `f(snapshot, tick)` called after every observe, before the reflexes get a
+        #: look. The day controller hooks it to run the watcher board and to turn what
+        #: changed between two observations into events (§2.2, §5) — both of which are
+        #: readings, not actions, which is why an observer belongs here and not in the
+        #: reflex list. A raise is swallowed and counted: a watcher that throws must
+        #: not end a day the body was surviving fine.
+        self.on_tick: Any = None
+        self.observer_errors = 0
 
         self.dead = False
         self.last_error: str | None = None
@@ -186,6 +194,11 @@ class BodyLoop(threading.Thread):
         self._reflex_started = False
         self._reflex_steps = 0
         self._reflex_history: list[ReflexEpisode] = []
+        #: `{name: {"fired": n, "ticks": n}}` for the WHOLE run. Separate from the
+        #: history ring because the ring is capped at three for the report's sake
+        #: (§6) and §8.3 wants per-reflex totals for a day of twelve hundred ticks.
+        #: One is what the model reads; the other is what the record keeps.
+        self.reflex_totals: dict[str, dict[str, int]] = {}
         #: A `submit` made while a reflex holds the body: it waits here rather than
         #: being refused, and `_waited` counts it against its own deadline.
         self._pending: Activity | None = None
@@ -359,12 +372,29 @@ class BodyLoop(threading.Thread):
                     return
                 self.ticks += 1
                 self._observed.set()
+                self._notify()
                 if not self._tick():
                     return
                 self._pace(started_at)
         finally:
             self._drain_pending()
             self._close_body()
+
+    def _notify(self) -> None:
+        """Hand this tick's snapshot to the observer, if anybody hooked one.
+
+        Taken through `self.snapshot()` so the observer sees the same joined view the
+        report does — including `[reflexes]`, which lives on the loop and not on
+        `SensedBody`.
+        """
+        observer = self.on_tick
+        if observer is None:
+            return
+        try:
+            observer(self.snapshot(), self.ticks)
+        except Exception as exc:  # noqa: BLE001 - see the attribute's comment
+            self.observer_errors += 1
+            self.last_error = f"on_tick: {type(exc).__name__}: {exc}"
 
     def _tick(self) -> bool:
         """One tick: reflexes first, then whatever the model has running.
@@ -505,6 +535,9 @@ class BodyLoop(threading.Thread):
             name=reflex.name, reason=reason, note=detail,
             took_at=since, released_at=self.ticks))
         del self._reflex_history[:-REFLEX_HISTORY_MAX]
+        total = self.reflex_totals.setdefault(reflex.name, {"fired": 0, "ticks": 0})
+        total["fired"] += 1
+        total["ticks"] += max(0, self.ticks - since)
         self.publish("reflex_released", {
             "reflex": reflex.name, "reason": reason, "note": detail,
             "held_ticks": max(0, self.ticks - since)})

@@ -701,3 +701,196 @@ required was made before it ran and is a harness *capability*, not a repair:
 makes the withheld subset the same subset in the MCP server, in `allowed_tools`, in the
 init assertion, in `ToolRunner`'s exposure gate, and in the run directory.
 
+---
+---
+
+# Phase 1 — the day loop, measured (P1-E, 2026-08-25)
+
+PHASE1-IMPL §2 and §11's P1-E row. Three questions were left open on purpose, to be
+settled by measurement rather than by reading the SDK's docstrings, and this section
+settles them: **what `max_turns` counts**, **what a day costs**, and **whether the day's
+clock is actually the day's clock**. The third one was not supposed to be a question. It
+became one because the first mock day answered it badly.
+
+This is not a pre-registration. The B1 pre-registration is P1-F's and is committed
+before the first live day; what is below is P1-E's harness measurement on the mock, and
+nothing in it is evidence about whether a model can live a day on the shard (§12 R4).
+
+## 1. `max_turns` is per `query()`, not per session
+
+**The sentence §2.6 asked for:** `max_turns` bounds the agent loop of **one
+`client.query()`**. It is not a session-wide allowance. Three consecutive queries in one
+`ClaudeSDKClient` opened with `max_turns=2` each ran to completion, each reported
+`num_turns: 2`, and none came back `error_max_turns`. A session-wide counter would have
+reported 2, 4, 6 and refused the second query.
+
+Measured by `tests/test_backend_multiturn.py` (`ANIMA_SMOKE=1`), which writes its own
+finding to `max_turns_finding.json` next to the run:
+
+| query | `result_subtype` | `terminal_reason` | SDK `num_turns` | our turns | `total_cost_usd` | context |
+|---|---|---|---|---|---|---|
+| 0 | `success` | `completed` | 2 | 2 | 0.012807 | 1,045 |
+| 1 | `success` | `completed` | 2 | 2 | 0.016573 | 1,219 |
+| 2 | `success` | `completed` | 2 | 2 | 0.020513 | 1,393 |
+
+Two things fall out of the same tape:
+
+- **`total_cost_usd` is cumulative across the session**, not per response — it grows
+  monotonically above. `DayController._fold_cost` is written to be correct under either
+  reading (a value at or above the last one contributes its increment, a value below it
+  contributes itself), so the budget ladder would have been right either way; but the
+  answer is now in the record rather than in a defensive branch.
+- **The context reading works mid-session.** `get_context_usage()` answered on every
+  query without disturbing the stream, which is what §2.5's compaction detection needs.
+
+**What this does not change.** §2.6's decision stands: `max_turns` is set to 10,000 and
+nothing depends on it. Per-query is the *convenient* answer, but "how many turns may one
+answer take" is not a question this project wants a number for — the day is ended by the
+tick clock, the wall clock and the budget watcher, and a response that came back
+`error_max_turns` would continue to the next wake rather than end the day.
+`max_budget_usd` **is** depended on, set to the day's cap, and a response ending
+`error_max_budget_usd` stops the day as `budget`.
+
+## 2. Three mock days
+
+`mock_day`, `claude-opus-5`, `effort=medium`, subscription auth, SDK 0.2.144 / CLI
+2.1.239. The world is `mock_ext.make_combat_world` — the staged warrior pocket offline,
+two pinned ettins on the diagonals, four shops at twelve tiles, fifty seeded coins, a
+hundred bandages — and the verdict is `judge.bank_deposit_min` on the bank box with
+`deaths` counted off the observation stream.
+
+| | d-m1 | d-m2 | d-m3 |
+|---|---|---|---|
+| `day_ticks` / `tick_s` | 200 / 0.2 | 200 / 0.2 | 1200 / 0.4 |
+| ticks actually run | **1,536** | 257 | 1,222 |
+| wall | 312s | 52s | 493s |
+| wakes | 1 | 1 | 2 |
+| turns | 28 | 10 | 31 |
+| tool calls | 27 | 9 | 30 |
+| `deaths` | 0 | 0 | 0 |
+| `kills` | 2 | 2 | 2 |
+| `banked` | 334 | 334 | 334 |
+| cost (session `total_cost_usd`) | $0.780 | $0.228 | $0.887 |
+| context max | 40,076 (4%) | 16,152 (2%) | 44,337 (4%) |
+| compactions | 0 | 0 | 0 |
+| reflexes fired | none | none | none |
+| `stop` | `day_over` | `day_over` | `day_over` |
+| how it ended | `RESPONSE_S` cut it, 7.7× over | clock cut it at 203 | clock cut it at 1,201 |
+
+All three reached a passing verdict on the harness's own terms (`deaths == 0 and
+banked > 0`). **That is a statement about the harness, not about the model** — it says a
+day can be fought, looted, banked and judged with nothing hand-written in the loop, and
+the three defects below are what it cost to be able to say it. Note also that all three
+days ran the same seed and killed the same two ettins for the same 284 gold: the
+variation between them is the model's shopping and wandering, not the world's.
+
+## 3. Three defects the runs found
+
+**D1 — a response outlived the day.** d-m1 ran to **tick 1,536 of a 200-tick day**, a
+7.7× overrun. §2.3's loop checks `day.over()` *between* responses, and d-m1's model
+never returned: one answer called twenty-seven tools over five minutes and was finally
+cut by `RESPONSE_S`, not by the clock. Nothing was watching the day while it did.
+
+This is not a cosmetic bound. B1's whole claim is that our 1200 ticks and anima2's 1200
+ticks are the same day (§2.1), and a model that keeps calling tools was quietly getting
+as long a day as it liked. Fixed by `ClaudeSdkBackend._one_response`: a watchdog task
+polls the clock every 250ms alongside the stream, and when the day ends it cancels the
+in-flight activity, interrupts the session and drains — the same machine the response
+timeout already used, told apart by which deadline tripped. d-m2 stopped at tick 203.
+
+The watchdog is a task rather than a check between messages because the gap between two
+messages is a whole tool call: a 60-second `attack` would overshoot the end of the day
+by a minute, and the point of a clock is that it is the clock. Regression:
+`test_a_response_is_cut_when_the_day_ends_under_it`.
+
+**D2 — the last message was answered with an action.** d-m2 was sent its `day_over`
+message — *"the day is over. Nothing you do now is counted"* — and answered it with a
+`drop_into` that put 334 gold in the bank box at **tick 203 of 200**. The verdict was a
+PASS earned three ticks after the benchmark ended.
+
+§2.3 says the last message is sent and not waited for; it does not say the world stays
+open while it is being ignored. Fixed by `ToolRunner.close(reason)`, called immediately
+before the final query: every subsequent dispatch comes back `refused` with a sentence
+saying why, and the row is still written, because a tool call made after the end of the
+day is a fact about the run. Regression:
+`test_nothing_reaches_the_world_after_the_day_is_over`.
+
+**D3 — a wake announced something that had stopped being true.** d-m3's second wake was
+`[woke] damage: 27`, and the hit it described had landed 452 ticks — three minutes —
+earlier, while the model was busy inside a five-minute response. The report under it was
+current, so nothing the model could *see* was wrong; what was wrong was the sentence
+above it saying this had just happened. Fixed by `STALE_WAKE_TICKS`: a queued event
+older than the idle window is not a wake reason, it is history, and history is what the
+report is for. Discards are counted in `meta.json` as `events_stale`, because a day that
+threw away forty wake reasons is a day whose cadence wants reading. Regression:
+`test_an_event_the_model_learns_about_three_minutes_late_is_not_a_wake`.
+
+All three have the same shape, and it is worth naming: **the harness told the model
+something it was not itself bound by** — the day is 200 ticks; nothing you do now is
+counted; you have just been hit. Each sentence was true of the design and false of the
+code. None would have been visible in a transcript — all three days read as competent —
+and none was found by a test, because each test would have had to be written by somebody
+who already knew. They were found by running a day and reading `tick 1536/200`,
+`banked 334` and `[woke] damage: 27` off lines a human was meant to read, which is the
+entire argument for `scripts/run_day.py` printing what it prints.
+
+## 4. What a day costs, and where §2.7's model is wrong
+
+§2.7 estimated a day at $2–8 from `N` = 80–160 **model calls**, with a wake per decision
+point and 1–3 tool calls per wake. The measured shape is different in one important way:
+
+> **The wake is not the unit of cost. The response is.** d-m1 spent its whole day —
+> 27 tool calls, 28 turns, $0.78 — inside **one** wake. The model does not hand control
+> back after a decision; it keeps calling tools until it runs out of things it wants to
+> do, and the wake machinery only gets a turn when it stops.
+
+The arithmetic is not wrong, and cache-read still dominates as predicted (d-m2:
+`cache_read` 34,757 against `output` 371). What is wrong is the causal story, and it
+matters for §2.7's mitigations. Doubling `IDLE_WAKE_TICKS` at $6 and narrowing wake kinds
+at $8 are levers on **how often the model is woken**, and on this evidence that is the
+smaller half of the bill. The lever that would actually bite is the length of one
+response — which is `RESPONSE_S`, and which we currently use only as a hang detector.
+
+d-m3 is the one to quote, because it ran B1's exact clock — 1200 ticks at the shard's
+0.4s pump — on the mock: **$0.89, 2 wakes, 31 turns, 30 tool calls, 493 seconds**. That
+is an order of magnitude under §2.7's $2–8, and the reason is visible in the same row:
+thirty tool calls, not the hundred and sixty the estimate assumed. A live day will fit
+fewer tool calls into the same 1200 ticks — the mock's tools return in milliseconds
+where the shard's take seconds — so the tool count will fall again and the per-decision
+cost will rise. The number to carry into B1 is the *shape*, not the dollar: **one response
+can be a whole day**, and the budget ladder must therefore be checked inside a response
+and not only between them. It is not, today: `spent_usd` only advances at a wake, so a
+single runaway response can spend past $10 before anything reads the number. That is a
+known gap, it is written here rather than fixed quietly, and P1-F should treat
+`max_budget_usd` (which the SDK does enforce per session) as the real cap.
+
+## 5. Reflexes never fired, and the context never filled
+
+Two negatives worth recording because both were predicted to be pressures.
+
+**No reflex fired in any of the three days.** The model kept its own HP up — it bandaged
+by hand with `use` + `target` + `wait_for_event` — and never crossed 40%. That is a
+finding about the fixture as much as the model: two pinned ettins at `prey_gap=4` on a
+150-HP warrior is not a survival test, and §3's five reflexes have no live coverage from
+these runs at all. Their coverage is `tests/test_reflexes.py` and
+`tests/test_loop_reflex.py`, and it stays that way until B1.
+
+**Context never came close.** 44,337 tokens was the largest of the three, reported by the
+SDK as **4%** of the window. §2.5's 115k/225k projections and §12's R3 are about a day with
+hundreds of tool calls; a day with twenty-seven does not get there. The compaction
+detector and the goal re-injection are therefore also uncovered by live evidence — they
+have unit coverage in `tests/test_day_loop.py` and nothing else.
+
+## 6. What P1-F inherits
+
+- The day's clock is enforced against the model's own loop, and nothing reaches the world
+  after it. Both are regressions now.
+- `max_turns` per query, `total_cost_usd` cumulative, `get_context_usage()` usable
+  mid-session.
+- `day.jsonl` — one row per wake with cost, context, banked, deaths, kills, alarms and
+  the reflex holding the body — plus `meta.json`'s `day` block and `verdict.b1_passed`,
+  which is §8.4's pass condition computed by the harness rather than by a reader.
+- Three open gaps, all named above: the budget ladder is only read at a wake; the wake
+  machinery is under-exercised by a real model because a real model rarely stops; and no
+  reflex and no compaction has live coverage, so `deaths=0` across these three days is
+  the fixture's doing and not the reflexes'.
