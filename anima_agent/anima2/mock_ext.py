@@ -28,34 +28,67 @@ outcomes against it, exactly as they will against the shard.
 
 from __future__ import annotations
 
+import random
 from collections import deque
 from dataclasses import dataclass, field
 
 from .constants import (
     BACKPACK_LAYER,
+    BANDAGE_GRAPHIC,
     BANK_CLILOC,
     BANKBOX_LAYER,
     BUY_CLILOC,
+    CORPSE_GRAPHIC,
+    CORPSE_REACH,
+    GHOST_BODY,
+    GOLD_GRAPHIC,
+    KATANA_GRAPHIC,
+    MELEE_REACH,
     PAPERDOLL_CLILOC,
+    PLATE_ARMOR_LAYERS,
+    RESURRECT_HITS,
+    RESURRECTION_CONTINUE_BUTTON,
+    RESURRECTION_TITLE_CLILOC,
     SELL_CLILOC,
+    SKILL_ANATOMY,
+    SKILL_HEALING,
+    WEAPON_LAYER,
 )
 from .contract import (
     Action,
+    Attack,
+    BuffView,
+    CorpseEquip,
+    CorpseEquipEntry,
+    CorpseLink,
+    DamageEvent,
     Drop,
+    GumpResponse,
+    GumpView,
     ItemView,
     JournalEntry,
+    MobileView,
     PickUp,
+    PlayerView,
     PopupEntry,
     PopupMenu,
     PopupRequest,
     PopupSelect,
     Position,
     Say,
+    ShopBuy,
+    ShopBuyEntry,
+    SkillView,
+    TargetCancel,
+    TargetCursor,
+    TargetObject,
+    Use,
     Walk,
     WalkTo,
+    WarMode,
 )
 from .geometry import DIRECTION_DELTAS, chebyshev, direction_toward
-from .mock_body import MockBanker, MockBody
+from .mock_body import MockBanker, MockBody, MockVendor
 
 #: `anima-core::path`'s `ROUTE_GOAL_SLOP`: a route is done when it is within this many
 #: tiles of the destination. The shard stops there because the destination tile is
@@ -488,3 +521,872 @@ class RoutedMockBody(MockBody):
             "z": [self.player.pos.z] * (side * side),
             "doors": [],
         }
+
+
+# =================================================================================
+# CombatMockBody — the fight, the death, and the recovery, offline (PHASE1-IMPL §7)
+# =================================================================================
+#
+# PLAN §5 wrote the hole down: "MockBody cannot imitate combat, targeting, or death".
+# Everything below closes it, and the bar is not "reproduce ServUO" — it is "run our
+# tools and our reflexes with no LLM and no shard". Where the two differ, the mock
+# does what the SERVER does, never what would be convenient for the brain: a body
+# double that helps is a double that teaches a lesson the shard will take back.
+#
+# What it deliberately does NOT model, which is the exact size of PHASE1-IMPL §12's
+# risk R4: ServUO's real damage and to-hit formulas, skill gain, stamina, weight
+# penalties, line of sight, creature flee AI (a creature here either never moves or
+# always chases), notoriety changes, corpse decay, and `Corpse.CheckLoot`'s looting
+# rights. A day that passes offline and fails live gets compared against this list
+# first.
+
+#: Ettin, the prey `run_warrior_village` stages (`servuo/Scripts/Mobiles/Normal/
+#: Ettin.cs:14-34`): body 0x02, `SetHits(82, 99)`, `SetDamage(7, 17)`.
+ETTIN_BODY = 0x02
+ETTIN_HITS_LO, ETTIN_HITS_HI = 82, 99
+ETTIN_DAMAGE_LO, ETTIN_DAMAGE_HI = 7, 17
+#: `AddLoot(Meager) + AddLoot(Average)` = `5d10+25` + `10d10+50` = 90..225 gold, mean
+#: ~157 (`Ettin.cs:70-72`, `LootPack.cs:424-441` — T2A takes the `Old*` branch). The
+#: potion pack Ettin also rolls is not modelled; gold is what a day is scored on.
+ETTIN_GOLD_LO, ETTIN_GOLD_HI = 90, 225
+
+#: Ticks between a creature's swings, at the 400ms pump the bridge runs at — five
+#: ticks is the ~2s a mundane melee creature swings on. Approximate on purpose: the
+#: real interval comes off weapon speed and stamina, neither of which is modelled.
+CREATURE_SWING_TICKS = 5
+#: How far a creature notices the player from (`skills/combat.py:30`'s engage range,
+#: read from the other side).
+CREATURE_AGGRO_RANGE = 10
+
+#: Ticks between OUR swings, and the damage one lands. A Katana at GM Swordsmanship
+#: on this shard, approximated — the real `BaseWeapon.OnHit` chain (to-hit roll,
+#: `Old*` damage dice, tactics/anatomy/strength bonuses, resistances) is NOT
+#: reproduced, and a test that depended on the exact number would be testing this
+#: constant rather than the tool that reads the result.
+PLAYER_SWING_TICKS = 4
+PLAYER_DAMAGE_LO, PLAYER_DAMAGE_HI = 12, 28
+
+#: A self-applied bandage's cast time, in 400ms ticks. `Bandage.cs:726-736`'s non-AOS
+#: branch is `9.4 + 0.6 * ((120 - dex) / 10)`; the staged warrior has Dex 125, so
+#: 9.1s → 23 ticks. anima2's documents say "about 16 seconds" in several places and
+#: that number is from nowhere — PHASE1-IMPL §1.3/C2.
+BANDAGE_TICKS = 23
+#: HP lost from the heal per slip. **Flat 4, not a 35% multiplier**: the multiplier is
+#: `Bandage.cs:529-536`'s AOS branch and this shard is T2A (`Config/Expansion.cfg:15`
+#: → `Core.AOS == false`), so the else-branch `toHeal -= m_Slips * 4` is what runs.
+#: anima2 quotes the AOS form in three documents and draws "bandaging in melee is
+#: void" from it; the true reading is "a net loss, and worse the more things hit you"
+#: (PHASE1-IMPL §1.3/C1).
+BANDAGE_SLIP_PENALTY = 4
+#: Every hit slips a non-AOS bandage: `PlayerMobile.cs:3565-3580`'s `disruptThreshold`
+#: is 0 below AOS. anima2 said so and it checks out (§1.3/C5).
+BANDAGE_DISRUPT_THRESHOLD = 0
+
+#: The `Bandage.cs` result lines this world can send, with the text the shard's own
+#: cliloc table resolves them to. Held literally rather than read through
+#: `cliloc.resolve` so the mock stays deterministic and needs no UO install.
+BANDAGE_LINES: dict[int, str] = {
+    500955: "That being is not damaged!",
+    500967: "You heal what little damage your patient had.",
+    500968: "You apply the bandages, but they barely help.",
+    500969: "You finish applying the bandages.",
+    1010060: "You have failed to cure your target!",
+}
+
+#: The gump id this world gives its resurrection dialog. ServUO's is assigned per
+#: gump instance and means nothing to a reader; what matters is that the ELEMENTS
+#: satisfy `skills/recovery.py:427-438`'s `_is_free_resurrection` exactly — title
+#: cliloc 1011022 plus a page-flagged button replying 1 — because a body that
+#: answered a looser shape would answer a shopkeeper's dialog too.
+RESURRECT_GUMP_ID = 0x0DEAD1
+
+#: How close a dead player has to get before a healer offers a resurrection. ServUO's
+#: wandering healer resurrects from its own `OnMovement` range; two tiles is what
+#: `skills/recovery.py:159-190`'s re-entry dance is built around.
+HEALER_RANGE = 2
+
+#: `BuffIconType` id for poison, and the short name anima-core resolves it to
+#: (`anima-core/src/net/game/ui.rs:233`).
+POISON_BUFF_ICON = 0x040E
+POISON_BUFF_NAME = "Poison"
+
+#: How many damage events an observation carries — `anima_core::world::
+#: MAX_RECENT_DAMAGE`. The wire sends the whole capped ring every poll, not a delta,
+#: which is why a consumer dedupes on `seq` (PHASE1-IMPL §6). PHASE1-IMPL §7.7 asks
+#: for "the last 25 ticks" instead; a count cap is what the bridge actually does, and
+#: the mock follows the bridge.
+RECENT_DAMAGE_CAP = 16
+
+#: How many entries one BUY window shows. ServUO hands out a partial subset of a
+#: vendor's stock and a DIFFERENT subset each opening — the ~15-of-45 defect
+#: `skills/market.py:193` met live and `OFFER_REOPEN_ATTEMPTS 4` exists for. It is a
+#: body defect the model cannot see, so `vendor_buy` re-rolls for it (§1.2), and this
+#: is the only way to give that path offline coverage.
+VENDOR_WINDOW_SIZE = 15
+
+
+@dataclass
+class MockCreature:
+    """One hostile mobile: what it is, how hard it hits, and whether it can walk.
+
+    `pinned` is `run_warrior_village`'s `[Set CantWalk true` (`village.py:3323-3364`)
+    — the fixture staging holds prey still so a warrior meets it instead of chasing
+    it across the map. The tools must not ASSUME it: `attack`'s own `max_seconds`
+    budget is what stops an unpinned creature from being chased forever (C22), and a
+    `pinned=False` creature here is how that gets tested.
+    """
+
+    serial: int
+    name: str = "an ettin"
+    pos: Position = field(default_factory=Position)
+    body: int = ETTIN_BODY
+    #: 5 = enemy (orange) — inside `constants.HOSTILE_NOTORIETY`.
+    notoriety: int = 5
+    hits: int = 90
+    hits_max: int = 90
+    pinned: bool = True
+    damage_lo: int = ETTIN_DAMAGE_LO
+    damage_hi: int = ETTIN_DAMAGE_HI
+    swing_ticks: int = CREATURE_SWING_TICKS
+    aggro_range: int = CREATURE_AGGRO_RANGE
+    gold_lo: int = ETTIN_GOLD_LO
+    gold_hi: int = ETTIN_GOLD_HI
+    #: Tick this creature may next swing on. `None` until it first stands next to the
+    #: player, so acquiring a target costs one swing interval rather than landing a
+    #: free hit on the tick of contact.
+    next_swing: int | None = None
+
+
+@dataclass
+class MockHealer:
+    """A wandering healer: stands still, and resurrects a ghost that reaches it."""
+
+    serial: int
+    pos: Position = field(default_factory=Position)
+    name: str = "a wandering healer"
+    #: 1 = innocent (blue). `attack` refuses these and says why (§4).
+    notoriety: int = 1
+    body: int = 0x190
+
+
+@dataclass
+class StockedVendor(MockVendor):
+    """A vendor whose BUY window is a fresh random SUBSET of its stock every opening.
+
+    anima2's `MockVendor.windows` is a list of pre-written openings that CYCLE, which
+    can prove a re-roll finds something the first window lacked but cannot produce the
+    live shape: a window that is genuinely a different random 15 of 45 each time. Both
+    stay — `windows` for the fixtures built on it, `stock` for the re-roll.
+    """
+
+    #: Everything the vendor owns, as `ShopBuyEntry`. The window is drawn from here.
+    stock: list = field(default_factory=list)
+    window_size: int = VENDOR_WINDOW_SIZE
+
+
+@dataclass
+class CombatMockBody(RoutedMockBody):
+    """`RoutedMockBody` plus creatures that hit back, corpses, ghosts, and bandages.
+
+    One `random.Random`, seeded by the fixture, is the source of every roll here —
+    damage, loot, heal amounts, cure rolls, and which slice of a vendor's stock a
+    window shows. `scripts/replay.py` has to be able to re-run a tape and reach the
+    same verdict, and a second RNG (or the module-level `random`) would make that
+    quietly false (§7).
+
+    Time is `tick`, incremented once per `observe()`, which is the only clock the
+    body has — the bridge's own 400ms pump on the other side.
+    """
+
+    #: `{serial: MockCreature}`. Kept beside `mobiles` rather than inside it: a
+    #: `MobileView` is the OBSERVATION of a creature and carries no swing timer or
+    #: loot table, and `observe()` projects one from the other every tick.
+    creatures: dict = field(default_factory=dict)
+    #: `{serial: MockHealer}`.
+    healers: dict = field(default_factory=dict)
+    #: What `Observation.skills` reports. The bandage maths reads Anatomy and Healing
+    #: out of it, so a fixture that stages a 100/100 warrior gets ServUO's 43..80.
+    skills: list = field(default_factory=list)
+    #: THE random source. Seeded by the fixture; never `random` module-level.
+    rng: random.Random = field(default_factory=lambda: random.Random(20260825))
+    #: Observations taken so far — this world's whole clock.
+    tick: int = 0
+
+    #: Serial source for corpses and the coins inside them, clear of fixture ranges.
+    _combat_serial_seq: int = 0x4F000000
+    #: Who `Attack` last named. Surfaced as `Observation.combatant`.
+    _attacking: int | None = None
+    #: Tick we may next swing on, reset whenever the target changes.
+    _next_swing: int | None = None
+    #: The 0x0B ring, as `(seq, serial, amount, tick)` — `tick` is bookkeeping and
+    #: never leaves this class.
+    _damage_ring: list = field(default_factory=list)
+    _damage_seq: int = 0
+    _corpse_links: list = field(default_factory=list)
+    _corpse_equips: dict = field(default_factory=dict)
+    #: Corpses whose contents have been asked for. ServUO does not send a container's
+    #: contents (0x3C) until it is opened, so a corpse standing in `items` proves
+    #: nothing about what is in it until somebody double-clicks it.
+    _opened: set = field(default_factory=set)
+    #: The bandage in flight: which serial answered the cursor, when it lands, and how
+    #: many hits have landed on us since it started.
+    _bandage_serial: int | None = None
+    _bandage_lands_at: int | None = None
+    _slips: int = 0
+    #: The body worn before dying, restored on resurrection.
+    _living_body: int = 0
+
+    # --- world building --------------------------------------------------------
+
+    def add_creature(self, creature: MockCreature) -> MockCreature:
+        """Put a hostile in the world and make it observable in the same breath."""
+        self.creatures[creature.serial] = creature
+        self._project_creature(creature)
+        return creature
+
+    def add_healer(self, healer: MockHealer) -> MockHealer:
+        self.healers[healer.serial] = healer
+        self.mobiles[healer.serial] = MobileView(
+            serial=healer.serial, name=healer.name, pos=healer.pos, body=healer.body,
+            notoriety=healer.notoriety, hits=100, hits_max=100, distance=0)
+        return healer
+
+    def _project_creature(self, creature: MockCreature) -> None:
+        self.mobiles[creature.serial] = MobileView(
+            serial=creature.serial, name=creature.name, pos=creature.pos,
+            body=creature.body, notoriety=creature.notoriety, hits=creature.hits,
+            hits_max=creature.hits_max, distance=0)
+
+    def _next_serial(self) -> int:
+        self._combat_serial_seq += 1
+        return self._combat_serial_seq
+
+    # --- Body protocol ---------------------------------------------------------
+
+    def observe(self):
+        """One tick of the world, then the snapshot the bridge would have sent.
+
+        Order is the whole of the semantics. Creatures swing before our bandage lands,
+        so a hit arriving on the landing tick still costs its four points; death is
+        settled after both, so the tick you die on is the tick the corpse exists.
+        """
+        self.tick += 1
+        if not self.player.dead:
+            self._creatures_act()
+            self._player_swing()
+        self._land_bandage()
+        self._settle_player_death()
+        self._offer_resurrection()
+        for creature in self.creatures.values():
+            self._project_creature(creature)
+        self.recent_damage = [DamageEvent(seq, serial, amount)
+                              for seq, serial, amount, _ in self._damage_ring]
+        obs = super().observe()
+        # Contents of an unopened corpse are not on the wire at all — see `_opened`.
+        obs.items = [i for i in obs.items if self._contents_visible(i)]
+        obs.combatant = self._attacking
+        obs.corpse_of = list(self._corpse_links)
+        obs.corpse_equip = list(self._corpse_equips.values())
+        obs.skills = list(self.skills)
+        obs.buffs = self._buffs()
+        return obs
+
+    def act(self, action: Action) -> None:
+        if self._combat_act(action):
+            self.actions.append(action)
+            return
+        super().act(action)
+
+    def _combat_act(self, action: Action) -> bool:
+        """Handle the actions this layer owns; `False` leaves the action to `super()`.
+
+        A ghost is the first gate. ServUO refuses nearly everything from a dead
+        player, so anything that is not walking, a double-click, or a gump answer is
+        swallowed here — which is also §1.2(c)'s point, that a ghost has no decision
+        to make and the recovery reflex should own the whole window.
+        """
+        if self.player.dead and not isinstance(action, Walk | WalkTo | Use | GumpResponse):
+            return True
+        if isinstance(action, WarMode):
+            self.war = bool(action.on)
+            return True
+        if isinstance(action, Attack):
+            if action.serial != self._attacking:
+                self._next_swing = None   # a new target starts a new swing timer
+            self._attacking = action.serial
+            return True
+        if isinstance(action, Use):
+            return self._use(action)
+        if isinstance(action, TargetObject):
+            return self._answer_cursor(action.serial)
+        if isinstance(action, TargetCancel):
+            self.pending_target = None
+            self._bandage_serial = None
+            return True
+        if isinstance(action, GumpResponse):
+            return self._answer_gump(action)
+        return False
+
+    # --- creatures -------------------------------------------------------------
+
+    def _creatures_act(self) -> None:
+        """Step toward the player if allowed, then swing if adjacent."""
+        for creature in list(self.creatures.values()):
+            here = creature.pos
+            dist = chebyshev(here, self.player.pos)
+            if not creature.pinned and MELEE_REACH < dist <= creature.aggro_range:
+                step = direction_toward(here, self.player.pos)
+                dx, dy = DIRECTION_DELTAS[step & 0x07]
+                target = (here.x + dx, here.y + dy)
+                if not self._is_blocked(target):
+                    creature.pos = Position(target[0], target[1], here.z)
+                    self._project_creature(creature)
+                    dist = chebyshev(creature.pos, self.player.pos)
+            if dist > MELEE_REACH:
+                creature.next_swing = None
+                continue
+            if creature.next_swing is None:
+                # Contact does not land a free hit: the swing timer starts here.
+                creature.next_swing = self.tick + creature.swing_ticks
+                continue
+            if self.tick < creature.next_swing:
+                continue
+            creature.next_swing = self.tick + creature.swing_ticks
+            amount = self.rng.randint(creature.damage_lo, creature.damage_hi)
+            self.hurt(self.player.serial, amount)
+
+    def hurt(self, serial: int, amount: int) -> None:
+        """Take `amount` off `serial` and post the 0x0B event the server would.
+
+        **`serial` is who was HURT, not who swung** (`anima_core::World::push_damage`,
+        and the packet itself). PHASE1-IMPL §7.1 writes the creature's serial into an
+        event describing damage to the PLAYER; that inverts the field, and a report
+        built against the inverted mock would read the shard's events backwards. The
+        attacker is recoverable from `combatant` and from who is standing next to you;
+        the field is not the place for it.
+        """
+        if amount <= 0:
+            return
+        if serial == self.player.serial:
+            self.player.hits -= amount
+            if self._bandage_lands_at is not None and amount > BANDAGE_DISRUPT_THRESHOLD:
+                self._slips += 1
+        else:
+            creature = self.creatures.get(serial)
+            if creature is None:
+                return
+            creature.hits -= amount
+            self._project_creature(creature)
+            if creature.hits <= 0:
+                self._kill_creature(creature)
+        self._damage_seq += 1
+        self._damage_ring.append((self._damage_seq, serial, amount, self.tick))
+        del self._damage_ring[:-RECENT_DAMAGE_CAP]
+
+    def _player_swing(self) -> None:
+        """Swing at `_attacking` — but only in war mode, and only inside reach.
+
+        Both halves are the lesson of §1.2(e): anima2 sent `Attack` packets for 831
+        ticks from out of range and the server did nothing, and the bug hid for
+        fifteen days because the fixture happened to spawn prey adjacent. Here the
+        `Attack` alone genuinely achieves nothing.
+        """
+        target = self.creatures.get(self._attacking) if self._attacking else None
+        if target is None:
+            self._next_swing = None
+            return
+        if not self.war or chebyshev(self.player.pos, target.pos) > MELEE_REACH:
+            self._next_swing = None
+            return
+        if self._next_swing is None:
+            self._next_swing = self.tick + PLAYER_SWING_TICKS
+            return
+        if self.tick < self._next_swing:
+            return
+        self._next_swing = self.tick + PLAYER_SWING_TICKS
+        self.hurt(target.serial, self.rng.randint(PLAYER_DAMAGE_LO, PLAYER_DAMAGE_HI))
+
+    def _kill_creature(self, creature: MockCreature) -> None:
+        """Remove the mobile, leave a corpse with coin in it, and link the two.
+
+        No journal line. ServUO sends none for an ordinary creature death — there is
+        no "You have killed an ettin" anywhere in `Scripts/` — and PHASE1-IMPL §7.2
+        asks for one "as a label". Inventing a line the shard never sends would let a
+        tool or a report offline depend on evidence that does not exist live, which is
+        the R4 failure this whole section is trying to bound. The kill is observable
+        without it: the mobile is gone and `corpse_of` names what the corpse was.
+        """
+        self.creatures.pop(creature.serial, None)
+        self.mobiles.pop(creature.serial, None)
+        if self._attacking == creature.serial:
+            self._attacking = None
+            self._next_swing = None
+        corpse = self._make_corpse(creature.pos, creature.body, creature.serial)
+        self.items[self._next_serial()] = ItemView(
+            serial=self._combat_serial_seq, graphic=GOLD_GRAPHIC,
+            amount=self.rng.randint(creature.gold_lo, creature.gold_hi),
+            pos=Position(), container=corpse.serial, layer=0, distance=0)
+
+    def _make_corpse(self, pos: Position, body: int, killed: int) -> ItemView:
+        """A corpse item plus its `corpse_of` link.
+
+        `amount` carries the dead thing's BODY id, which is how ServUO ships a corpse
+        and how `skills/recovery.py:607-638` recognises its own (`graphic == 0x2006
+        and amount == the body worn at death`).
+        """
+        corpse = ItemView(
+            serial=self._next_serial(), graphic=CORPSE_GRAPHIC, amount=body,
+            pos=Position(pos.x, pos.y, pos.z), container=None, layer=0, distance=0)
+        self.items[corpse.serial] = corpse
+        self._corpse_links.append(CorpseLink(corpse=corpse.serial, killed=killed))
+        return corpse
+
+    # --- our own death ---------------------------------------------------------
+
+    def _settle_player_death(self) -> None:
+        """Ghost, corpse, and everything that was on us moved into it.
+
+        The held cursor item does NOT go to the corpse: ServUO drops what is on the
+        cursor into the pack (or at the feet), which is why C15 requires the recovery
+        reflex to start with `held = None` rather than to go looking for it on the
+        corpse.
+        """
+        if self.player.dead or self.player.hits > 0:
+            return
+        self.player.hits = 0
+        self.player.dead = True
+        self._living_body = self.player.body
+        self.war = False
+        self._attacking = None
+        self._next_swing = None
+        self.pending_target = None
+        self._bandage_serial = None
+        self._bandage_lands_at = None
+        self._slips = 0
+        self.cancel_route()
+
+        pack = self._pack_serial()
+        if self.held is not None:
+            held, self.held = self.held, None
+            held.container = pack
+            held.pos = Position()
+            self.items[held.serial] = held
+            self._merge_stacks(held)
+
+        corpse = self._make_corpse(self.player.pos, self._living_body,
+                                   self.player.serial)
+        worn = [i for i in self.items.values()
+                if i.container == self.player.serial
+                and i.layer not in (BACKPACK_LAYER, BANKBOX_LAYER)]
+        carried = [i for i in self.items.values() if i.container == pack]
+        entries = [CorpseEquipEntry(layer=i.layer, serial=i.serial) for i in worn]
+        if entries:
+            self._corpse_equips[corpse.serial] = CorpseEquip(
+                corpse=corpse.serial, entries=entries)
+        for item in worn + carried:
+            item.container = corpse.serial
+            item.layer = 0
+            item.pos = Position()
+        self.player.body = GHOST_BODY
+
+    def _offer_resurrection(self) -> None:
+        """Push the healer's gump once a ghost is standing next to a healer."""
+        if not self.player.dead:
+            return
+        if any(getattr(g, "gump_id", None) == RESURRECT_GUMP_ID for g in self.gumps):
+            return
+        near = any(chebyshev(self.player.pos, h.pos) <= HEALER_RANGE
+                   for h in self.healers.values())
+        if not near:
+            return
+        self.gumps.append(GumpView(
+            serial=self.player.serial, gump_id=RESURRECT_GUMP_ID,
+            elements=[
+                {"type": "text",
+                 "text": {"cliloc": {"id": RESURRECTION_TITLE_CLILOC}}},
+                {"type": "button", "pageflag": 1,
+                 "reply_id": RESURRECTION_CONTINUE_BUTTON},
+            ]))
+
+    def _answer_gump(self, action: GumpResponse) -> bool:
+        gump = next((g for g in self.gumps
+                     if getattr(g, "gump_id", None) == action.gump_id), None)
+        if gump is None or gump.gump_id != RESURRECT_GUMP_ID:
+            return False   # somebody else's dialog: `MockBody.act` still closes it
+        self.gumps.remove(gump)
+        if action.button != RESURRECTION_CONTINUE_BUTTON or not self.player.dead:
+            return True    # any other button just dismisses it, still a ghost
+        # `Mobile.Resurrect` (`Server/Mobile.cs:3646-3675`): ten hits, war off, poison
+        # gone. The CORPSE STAYS — recovering the gear off it is a separate errand,
+        # and pretending otherwise would delete the window §1.2(c) is about.
+        self.player.dead = False
+        self.player.body = self._living_body or self.player.body
+        self.player.hits = min(RESURRECT_HITS, self.player.hits_max)
+        self.player.poisoned = False
+        self.war = False
+        return True
+
+    # --- bandages --------------------------------------------------------------
+
+    def _use(self, action: Use) -> bool:
+        item = self.items.get(action.serial)
+        if item is None:
+            return False
+        if item.graphic == CORPSE_GRAPHIC:
+            # `Corpse.Open`: in range 2, or nothing happens and nothing is said.
+            if chebyshev(self.player.pos, item.pos) <= CORPSE_REACH:
+                self._opened.add(item.serial)
+            return True
+        if item.graphic != BANDAGE_GRAPHIC:
+            return False
+        if self.player.dead or self.pending_target is not None:
+            return True
+        self._bandage_serial = item.serial
+        # `target_type == 0` (object) and `cursor_flag == 2` (beneficial) — the pair
+        # `skills/survival.py:158-231` validates before answering, so that a cursor
+        # opened by something else is never answered with our own serial.
+        self.pending_target = TargetCursor(target_type=0, cursor_id=self.tick,
+                                           cursor_flag=2)
+        return True
+
+    def _answer_cursor(self, serial: int) -> bool:
+        if self.pending_target is None:
+            return True
+        self.pending_target = None
+        bandage_serial, self._bandage_serial = self._bandage_serial, None
+        bandage = self.items.get(bandage_serial) if bandage_serial else None
+        if bandage is None or serial != self.player.serial:
+            # Only self-healing is modelled; anything else consumes the cursor and
+            # does nothing, which is what an unhandled target does live too.
+            return True
+        if self.player.hits >= self.player.hits_max and not self.player.poisoned:
+            self._say_cliloc(500955)   # refused — and the bandage is NOT consumed
+            return True
+        self._consume_one(bandage)
+        self._bandage_lands_at = self.tick + BANDAGE_TICKS
+        self._slips = 0
+        return True
+
+    def _land_bandage(self) -> None:
+        if self._bandage_lands_at is None or self.tick < self._bandage_lands_at:
+            return
+        self._bandage_lands_at = None
+        if self.player.dead:
+            return
+        low, high = self._heal_range()
+        healed = self.rng.uniform(low, high) - self._slips * BANDAGE_SLIP_PENALTY
+        if healed < 1:
+            healed, line = 1.0, 500968
+        else:
+            line = 500969
+        self.player.hits = min(self.player.hits_max, self.player.hits + int(healed))
+        self._say_cliloc(line)
+        if self.player.poisoned:
+            # `Bandage.cs`'s cure roll, approximated: better Healing and fewer slips
+            # cure more often. The real roll also weighs poison level, which this
+            # world has no notion of.
+            chance = (self._skill(SKILL_HEALING) + 10) / 100 - self._slips * 0.02
+            if self.rng.random() < chance:
+                self.player.poisoned = False
+            else:
+                self._say_cliloc(1010060)
+        self._slips = 0
+
+    def _heal_range(self) -> tuple[float, float]:
+        """`Bandage.cs:516-522`'s NON-AOS branch. 100/100 gives ServUO's 43..80."""
+        anatomy, healing = self._skill(SKILL_ANATOMY), self._skill(SKILL_HEALING)
+        return (anatomy / 5.0 + healing / 5.0 + 3.0,
+                anatomy / 5.0 + healing / 2.0 + 10.0)
+
+    def _skill(self, skill_id: int, default: float = 100.0) -> float:
+        return next((s.value for s in self.skills if s.id == skill_id), default)
+
+    def _consume_one(self, item: ItemView) -> None:
+        item.amount -= 1
+        if item.amount <= 0:
+            self.items.pop(item.serial, None)
+
+    def _say_cliloc(self, cliloc: int) -> None:
+        """A localized line addressed to us — `cliloc` AND `display`, both filled.
+
+        Both, because the reflexes match on the id (a shard with a different English
+        table still says 500969) while the report shows the words. A mock that filled
+        only one would let one of those two paths pass untested.
+        """
+        self._journal.append(JournalEntry(
+            serial=self.player.serial, name=self.player.name, text="", msg_type=0,
+            hue=0, cliloc=cliloc, display=BANDAGE_LINES.get(cliloc, "")))
+
+    # --- what an observation shows ---------------------------------------------
+
+    def _contents_visible(self, item: ItemView) -> bool:
+        """False while the item sits inside a corpse nobody has opened.
+
+        ServUO sends a container's contents (0x3C) on open, not on sight, so a corpse
+        lying in `items` says nothing about what is in it. Modelling that is what
+        makes `loot`'s `Use` → settle → re-`Use` ladder (§4) mean anything offline:
+        without it the corpse's gold is visible from the moment of death and the
+        opening half of the tool is never exercised.
+        """
+        container = item.container
+        seen: set[int] = set()
+        while container is not None and container not in seen:
+            seen.add(container)
+            parent = self.items.get(container)
+            if parent is None:
+                return True
+            if parent.graphic == CORPSE_GRAPHIC and parent.serial not in self._opened:
+                return False
+            container = parent.container
+        return True
+
+    def _buffs(self) -> list:
+        """The icon bar. Only poison, because only poison is modelled."""
+        if not self.player.poisoned:
+            return []
+        return [BuffView(icon=POISON_BUFF_ICON, name=POISON_BUFF_NAME, dur=0)]
+
+    # --- lift, with the container's own range ----------------------------------
+
+    def _pick_up(self, action: PickUp) -> None:
+        """`RoutedMockBody._pick_up` plus the rule for items inside a ground container.
+
+        Upstream range-checks a loose ground item and lets anything with a container
+        through, which offline made a corpse lootable from across the pocket. ServUO
+        checks the container's own world location, and refuses silently — no journal
+        line, no packet — so the tool has to report the distance itself (§D17).
+        """
+        item = self.items.get(action.serial)
+        if item is not None and item.container is not None and self.held is None:
+            holder = self.items.get(item.container)
+            if holder is not None and holder.container is None:
+                if chebyshev(self.player.pos, holder.pos) > LIFT_RADIUS:
+                    return
+                if holder.graphic == CORPSE_GRAPHIC and holder.serial not in self._opened:
+                    return
+        super()._pick_up(action)
+
+    # --- the vendor's partial window -------------------------------------------
+
+    def _vendor_act(self, action: Action) -> bool:
+        if isinstance(action, PopupSelect):
+            vendor = self.vendors.get(action.serial)
+            if isinstance(vendor, StockedVendor):
+                self.popup = None
+                chosen = next((e.cliloc for e in self._popup_entries(vendor)
+                               if e.index == action.index), BUY_CLILOC)
+                if chosen == SELL_CLILOC:
+                    self.shop_sell = self._sell_window(vendor)
+                else:
+                    self.shop_buy = self._roll_window(vendor)
+                return True
+        return super()._vendor_act(action)
+
+    def _roll_window(self, vendor: StockedVendor) -> ShopBuy:
+        """A fresh random subset of the stock — a DIFFERENT one each opening.
+
+        `market.py:193`'s live defect, and the only offline coverage `vendor_buy`'s
+        four re-rolls will ever get. Drawn from the one seeded RNG, so a replay of the
+        same tape sees the same windows in the same order.
+        """
+        vendor.opens += 1
+        size = min(vendor.window_size, len(vendor.stock))
+        return ShopBuy(vendor=vendor.serial, container=vendor.container,
+                       entries=self.rng.sample(list(vendor.stock), size))
+
+    def _settle_purchase(self, action) -> None:
+        """Pay in full or buy nothing, then merge what arrived into the pack's stacks.
+
+        `BaseVendor.OnBuyItems` totals the order and refuses the whole thing when the
+        gold is short; anima2's mock instead deducted whatever was there and handed
+        the goods over regardless, so "not enough gold" was a state no offline test
+        could reach. Stack merging matters for the opposite reason: buying a hundred
+        bandages twice leaves ONE pile on the shard, and a tool that proved its
+        purchase by "a new serial appeared" would be right offline and wrong live.
+        """
+        if self.shop_buy is None:
+            return
+        pack = self._pack_serial()
+        if pack is None:
+            return
+        offers = {e.serial: e for e in self.shop_buy.entries}
+        owed = sum(offers[s].price * n for s, n in action.items
+                   if s in offers and n > 0)
+        purse = sum(i.amount for i in self.items.values()
+                    if i.graphic == GOLD_GRAPHIC and i.container == pack)
+        if owed > purse:
+            return
+        before = set(self.items)
+        super()._settle_purchase(action)
+        for serial in set(self.items) - before:
+            arrived = self.items.get(serial)
+            if arrived is not None:
+                self._merge_stacks(arrived)
+
+
+# --- the warrior pocket, as a world ---------------------------------------------
+#
+# `scenarios/mock_bank.py` is where scenario M's world lives, and the same discipline
+# says a combat world belongs beside it rather than inside a conftest (§D7: two copies
+# of a world is how anima2 ended up scoring its mock and its shard by different
+# rules). Phase 1's task split does not own that file yet, so the builder lives here,
+# next to the body it builds, and `tests/conftest.py` re-exports it. When P1-F writes
+# `staging/warrior.py` this is the function its offline twin should move next to.
+
+#: The hunting pocket `run_warrior_village` stages in (`profession.py:144`).
+WARRIOR_STAND = (2587, 408)
+#: `village.py:3269-3288`'s `_VENDOR_GAP` — how far out the four shops stand — and
+#: `_PREY_GAP`, the diagonal offset a pinned creature is placed at.
+VENDOR_GAP = 12
+PREY_GAP = 2
+
+WARRIOR_SERIAL = 0x1
+WARRIOR_PACK_SERIAL = 0x0401
+WARRIOR_GOLD_SERIAL = 0x0800
+WARRIOR_BANDAGE_SERIAL = 0x0801
+WARRIOR_SWORD_SERIAL = 0x0802
+#: Six plate pieces, one per layer, allocated from here in `PLATE_ARMOR_LAYERS` order.
+WARRIOR_ARMOUR_SERIAL_BASE = 0x0810
+WARRIOR_BANKER_SERIAL = 0x2001
+WARRIOR_HEALER_SERIAL = 0x2002
+WARRIOR_VENDOR_SERIAL = 0x2003
+WARRIOR_BANK_BOX_SERIAL = 0x0A01
+#: Prey serials, in the order `make_combat_world(ettins=n)` places them.
+ETTIN_SERIALS = (0x3001, 0x3002, 0x3003, 0x3004)
+#: Stock serials for the vendor's shelves.
+STOCK_SERIAL_BASE = 0x7100
+
+BACKPACK_GRAPHIC = 0x0E75
+#: Str 200 / Dex 125 / Hits 150 — `village.py:3492-3502`'s `[Set` order, and the
+#: reason it is an order: non-AOS `HitsMax` is a getter over `RawStr`.
+WARRIOR_HITS = 150
+WARRIOR_STR, WARRIOR_DEX = 200, 125
+#: `enforce_gold_provenance` deletes the account's arrival coins and `[AddToPack Gold
+#: 50` is the seed that replaces them (`village.py`, §8.1 step 7).
+WARRIOR_SEED_GOLD = 50
+WARRIOR_BANDAGES = 100
+
+#: The four diagonals a creature may be pinned on, in the order they are used.
+DIAGONALS = ((PREY_GAP, PREY_GAP), (-PREY_GAP, PREY_GAP),
+             (PREY_GAP, -PREY_GAP), (-PREY_GAP, -PREY_GAP))
+
+
+def warrior_skills(**overrides: float) -> list:
+    """The staged warrior's skills: Swordsmanship/Tactics/Anatomy/Healing at GM.
+
+    Only the two the body actually reads carry real ids — `SKILL_ANATOMY` and
+    `SKILL_HEALING` (`skills/survival.py:20-21`), which is what the bandage maths
+    needs. Nothing in this project resolves a Swordsmanship id, so listing one with a
+    guessed number would be a lie a later reader would build on.
+    """
+    values = {SKILL_ANATOMY: 100.0, SKILL_HEALING: 100.0}
+    values.update({int(k): float(v) for k, v in overrides.items()})
+    return [SkillView(id=i, value=v, base=v, cap=100.0, lock=0)
+            for i, v in sorted(values.items())]
+
+
+def default_stock(size: int = 45) -> list:
+    """A vendor's shelves — big enough that a 15-entry window is a real subset.
+
+    Bandages first, because that is the purchase a warrior day actually needs, and
+    then filler priced and graphic'd distinctly so a test can say WHICH entries a
+    window showed. Fifteen of forty-five is `market.py:193`'s own live ratio.
+    """
+    stock = [ShopBuyEntry(price=8, name="bandage", serial=STOCK_SERIAL_BASE,
+                          graphic=BANDAGE_GRAPHIC, amount=100)]
+    stock += [ShopBuyEntry(price=10 + i, name=f"item {i}", serial=STOCK_SERIAL_BASE + i,
+                           graphic=0x1B00 + i, amount=1)
+              for i in range(1, max(1, size))]
+    return stock
+
+
+def make_combat_world(
+    *,
+    ettins: int = 1,
+    ettin_hits: int = 90,
+    pinned: bool = True,
+    ettin_damage: tuple[int, int] = (ETTIN_DAMAGE_LO, ETTIN_DAMAGE_HI),
+    hits: int = WARRIOR_HITS,
+    bandages: int = WARRIOR_BANDAGES,
+    gold: int = WARRIOR_SEED_GOLD,
+    armed: bool = True,
+    armoured: bool = True,
+    healer: bool = True,
+    banker: bool = True,
+    vendor: bool = True,
+    stock: list | None = None,
+    stand: tuple[int, int] = WARRIOR_STAND,
+    prey_gap: int = PREY_GAP,
+    seed: int = 20260825,
+) -> CombatMockBody:
+    """The staged warrior pocket, offline: a fighter, its prey, and the four shops.
+
+    The layout is `village.py:3536-3568`'s, so that what a test walks here is what a
+    day walks live: the shops sit `VENDOR_GAP` out along the four axes — IronWorker
+    +x, Healer −x, Banker +y — and the prey is pinned on a `PREY_GAP` DIAGONAL, never
+    on one of the stand's eight neighbours, because a creature that cannot walk is a
+    permanent wall (§8.2). `prey_gap` widens that diagonal — an unpinned creature
+    staged further out has to WALK in, which is how the approach half of a fight (and
+    of `attack`) gets tested at all.
+
+    Every default is the staged baseline `staging/warrior.py` will assert: armed,
+    armoured, a hundred bandages, fifty seeded coins, nothing banked. A test that
+    wants a warrior in trouble asks for it by argument rather than by reaching into
+    the world afterwards.
+    """
+    sx, sy = stand
+    body = CombatMockBody(
+        player=PlayerView(
+            serial=WARRIOR_SERIAL, name="Anima", pos=Position(sx, sy, 0),
+            hits=hits, hits_max=WARRIOR_HITS, stam=WARRIOR_DEX, stam_max=WARRIOR_DEX,
+            strength=WARRIOR_STR, dexterity=WARRIOR_DEX, body=0x190),
+        rng=random.Random(seed),
+        skills=warrior_skills(),
+    )
+    body.items[WARRIOR_PACK_SERIAL] = ItemView(
+        serial=WARRIOR_PACK_SERIAL, graphic=BACKPACK_GRAPHIC, amount=1, pos=Position(),
+        container=WARRIOR_SERIAL, layer=BACKPACK_LAYER, distance=0)
+    if gold:
+        body.items[WARRIOR_GOLD_SERIAL] = ItemView(
+            serial=WARRIOR_GOLD_SERIAL, graphic=GOLD_GRAPHIC, amount=gold,
+            pos=Position(), container=WARRIOR_PACK_SERIAL, layer=0, distance=0)
+    if bandages:
+        body.items[WARRIOR_BANDAGE_SERIAL] = ItemView(
+            serial=WARRIOR_BANDAGE_SERIAL, graphic=BANDAGE_GRAPHIC, amount=bandages,
+            pos=Position(), container=WARRIOR_PACK_SERIAL, layer=0, distance=0)
+    if armed:
+        body.items[WARRIOR_SWORD_SERIAL] = ItemView(
+            serial=WARRIOR_SWORD_SERIAL, graphic=KATANA_GRAPHIC, amount=1,
+            pos=Position(), container=WARRIOR_SERIAL, layer=WEAPON_LAYER, distance=0)
+    if armoured:
+        for i, (graphic, layer) in enumerate(sorted(PLATE_ARMOR_LAYERS.items())):
+            serial = WARRIOR_ARMOUR_SERIAL_BASE + i
+            body.items[serial] = ItemView(
+                serial=serial, graphic=graphic, amount=1, pos=Position(),
+                container=WARRIOR_SERIAL, layer=layer, distance=0)
+    if banker:
+        body.bankers[WARRIOR_BANKER_SERIAL] = MockBanker(
+            serial=WARRIOR_BANKER_SERIAL, box_serial=WARRIOR_BANK_BOX_SERIAL)
+        body.mobiles[WARRIOR_BANKER_SERIAL] = MobileView(
+            serial=WARRIOR_BANKER_SERIAL, name="Bertram the banker",
+            pos=Position(sx, sy + VENDOR_GAP, 0), body=0x190, notoriety=7,
+            hits=100, hits_max=100, distance=0)
+    if healer:
+        body.add_healer(MockHealer(serial=WARRIOR_HEALER_SERIAL,
+                                   pos=Position(sx - VENDOR_GAP, sy, 0)))
+    if vendor:
+        body.vendors[WARRIOR_VENDOR_SERIAL] = StockedVendor(
+            serial=WARRIOR_VENDOR_SERIAL, stock=list(default_stock() if stock is None else stock))
+        body.mobiles[WARRIOR_VENDOR_SERIAL] = MobileView(
+            serial=WARRIOR_VENDOR_SERIAL, name="Gareth the ironworker",
+            pos=Position(sx + VENDOR_GAP, sy, 0), body=0x190, notoriety=1,
+            hits=100, hits_max=100, distance=0)
+    for i in range(ettins):
+        dx, dy = DIAGONALS[i % len(DIAGONALS)]
+        scale = prey_gap // PREY_GAP if prey_gap >= PREY_GAP else 1
+        dx, dy = dx * scale, dy * scale
+        body.add_creature(MockCreature(
+            serial=ETTIN_SERIALS[i % len(ETTIN_SERIALS)],
+            pos=Position(sx + dx, sy + dy, 0), hits=ettin_hits, hits_max=ettin_hits,
+            pinned=pinned, damage_lo=ettin_damage[0], damage_hi=ettin_damage[1]))
+    return body

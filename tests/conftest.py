@@ -19,6 +19,21 @@ from __future__ import annotations
 
 import pytest
 
+from anima_agent.anima2.mock_ext import (  # noqa: F401 - re-exported for tests
+    ETTIN_SERIALS,
+    VENDOR_GAP,
+    WARRIOR_BANDAGE_SERIAL,
+    WARRIOR_BANK_BOX_SERIAL,
+    WARRIOR_BANKER_SERIAL,
+    WARRIOR_GOLD_SERIAL,
+    WARRIOR_HEALER_SERIAL,
+    WARRIOR_PACK_SERIAL,
+    WARRIOR_SERIAL,
+    WARRIOR_STAND,
+    WARRIOR_SWORD_SERIAL,
+    WARRIOR_VENDOR_SERIAL,
+    make_combat_world,
+)
 from anima_agent.scenarios.mock_bank import (  # noqa: F401 - re-exported for tests
     BACKPACK_GRAPHIC,
     BANKER_BODY,
@@ -45,3 +60,20 @@ make_bank_world = make_world
 def bank_world():
     """Scenario M's world, as a factory — see `mock_bank.make_world` for the arguments."""
     return make_world
+
+
+@pytest.fixture
+def combat_world():
+    """The staged warrior pocket, as a factory — Phase 1's `bank_world` (PHASE1-IMPL §7).
+
+        def test_something(combat_world):
+            body = combat_world()                       # armed, armoured, one pinned ettin
+            body = combat_world(ettins=2, pinned=False) # ...that walks at you
+            body = combat_world(hits=20, bandages=0)    # ...a warrior in trouble
+
+    Same rule as `bank_world`: the world lives with the body it builds
+    (`anima2.mock_ext.make_combat_world`) and this only re-exports it, so a test and a
+    run can never be looking at two different worlds (§D7). Every keyword is listed on
+    `make_combat_world` itself.
+    """
+    return make_combat_world
