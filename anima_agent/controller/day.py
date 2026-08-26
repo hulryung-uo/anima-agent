@@ -221,6 +221,7 @@ class DayController:
         cost_cap_usd: float = COST_CAP_USD,
         grace_ticks: int = DAY_GRACE_TICKS,
         memory: Any = None,
+        reflect: Any = None,
         resume: Any = None,
         resume_path: Any = None,
         snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
@@ -238,6 +239,16 @@ class DayController:
         #: dropped and the day is noted as having had none, because the alternative is
         #: a benchmark that dies on a directory permission.
         self.memory = memory
+        #: PHASE2-IMPL §2, and the wiring P2-D specified but left to F: a
+        #: `cognition.reflect.Reflector`, or `None` for a day that does not think about
+        #: itself. Three call sites and no more — `note_wake` offers it every wake,
+        #: `note_call` gets every tool-call row, and `_finish_day` waits for the last
+        #: round. Duck-typed and swallowing for the same reason `self.memory` is: a
+        #: reflector that raises must cost the day a reflection, never the day.
+        self.reflect = reflect
+        #: §R8. What L3 spent, folded into the day's own ladder rather than kept beside
+        #: it — a cap that does not count reflection is a cap that lies.
+        self.side_cost_usd = 0.0
         self.judge = judge
         self.log = log
         self.board = board if board is not None else WatcherBoard()
@@ -296,6 +307,15 @@ class DayController:
         #: than logged at the model: §2.5 asks whether memory REACHED the prompt, and
         #: "it threw four times" is that answer in the one place `meta.json` can read.
         self.memory_errors = 0
+        #: How many times `self.reflect` raised. Counted for the same reason
+        #: `memory_errors` is: §2.5 asks whether reflection RAN, and a swallowed
+        #: exception that left no number would answer that question with silence.
+        self.reflect_errors = 0
+        #: How many journal lines were lost. Kept apart from `memory_errors`
+        #: because that number answers §2.5's question — did what the model
+        #: wrote REACH the prompt — and a journal line is an input to L3, not to
+        #: the model. One counter for two questions would answer neither.
+        self.journal_errors = 0
         #: §6.3. The `PreCompact` hook's count, and the heuristic's, kept APART. The
         #: hook is the fact; `compactions` is what the day reports; and a day where the
         #: two disagree is a finding rather than a tie to break silently — D4 is what
@@ -894,6 +914,11 @@ class DayController:
         }
         if self.log is not None:
             self.log.day(row)
+        self._journal(_journal_wake_line(row))
+        # §2.2's triggers get their look AFTER the row is on disk and BEFORE the return
+        # value the backend acts on: a reflection reads the journal this wake just
+        # appended to, and it must not be able to delay the answer to "is the day over".
+        self.maybe_reflect(row["event"])
         if self.spent_usd >= self.cost_cap_usd:
             self.stop_reason = "budget"
         self._carried_reinjection = []
@@ -940,6 +965,68 @@ class DayController:
         of the day's bill sitting outside the number the budget ladder reads.
         """
         self._fold_cost(cost_usd)
+
+    def note_side_cost(self, cost_usd: float | None) -> None:
+        """Money spent by something that is not the day's own session (§12 R8).
+
+        L3 reflection runs on its own SDK client, so its bill never reaches
+        `ResultMessage.total_cost_usd` for this day — and `_fold_cost` cannot be used
+        for it, because that method reads its argument against `_cost_last` to decide
+        whether a counter is cumulative or per-response. A reflection's cost is neither:
+        it is an amount. So it is added, and kept separately as well, so `meta.json` can
+        say how much of the day's spend the model itself did not choose.
+        """
+        if cost_usd is None:
+            return
+        try:
+            value = float(cost_usd)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return
+        if value <= 0:
+            return
+        self.side_cost_usd += value
+        self.spent_usd += value
+
+    def note_call(self, row: dict) -> None:
+        """One `tool_calls.jsonl` row: into the journal, then at L3's two triggers.
+
+        Called from the logger's own write hook, which is the one place a row exists
+        AND has already been persisted — a trigger that fired on a call whose row never
+        reached the file would be a reflection about a day the record cannot show.
+        """
+        self._journal(_journal_call_line(row, self.clock.elapsed()))
+        if self.reflect is None:
+            return
+        try:
+            self.reflect.note_call(row)
+        except Exception:  # noqa: BLE001 - a reflector never costs the day a tool call
+            self.reflect_errors += 1
+
+    def _journal(self, line: str) -> None:
+        """One line into `journal/<date>.md` — the only file L3 reads (§1.2, §2.3).
+
+        Written HERE and not by the tools, because §2.3's reflection window is "the
+        journal since the last reflection" and a journal only the memory verbs wrote to
+        would contain the day's writing and not the day. A wake is two lines a day on
+        B1's measured cadence; the reflection prompt in §2.5 quotes `in_journal_lines:
+        31`, which is a number only the tool calls can reach.
+        """
+        if self.memory is None or not line:
+            return
+        try:
+            self.memory.append_journal(line)
+        except Exception:  # noqa: BLE001 - a full or unwritable journal is not a failed day
+            self.journal_errors += 1
+
+    def maybe_reflect(self, why: str) -> bool:
+        """Offer L3 a trigger. Never blocks (§2.4) and never raises."""
+        if self.reflect is None:
+            return False
+        try:
+            return bool(self.reflect.maybe_reflect(why, self))
+        except Exception:  # noqa: BLE001 - see `note_call`
+            self.reflect_errors += 1
+            return False
 
     def _fold_cost(self, cost_usd: float | None) -> None:
         """Accumulate a counter that may be cumulative OR per-response, and may reset.
@@ -1032,6 +1119,15 @@ class DayController:
             "resumed_from_tick": None if self.resumed is None else self.resumed.ticks_done,
             "snapshots": self.snapshots,
             "snapshot_errors": self.snapshot_errors,
+            # §2.5 and §12 R8. Three numbers a reader needs before believing a B6 pair:
+            # how much of the day's spend the model did not choose, how many memory
+            # blocks never reached a prompt, and how many journal lines L3 never saw.
+            "side_cost_usd": round(self.side_cost_usd, 6),
+            "memory_errors": self.memory_errors,
+            "journal_errors": self.journal_errors,
+            "reflect_errors": self.reflect_errors,
+            "reflex_log_rows": int(getattr(self.loop, "reflex_rows", 0) or 0),
+            "reflex_log_errors": int(getattr(self.loop, "reflex_log_errors", 0) or 0),
             "reflex_recent": [
                 {"name": e.name, "reason": e.reason, "note": e.note,
                  "took_at": e.took_at, "released_at": e.released_at}
@@ -1146,6 +1242,37 @@ def _hostile_count(obs: Any) -> int:
     return len(hostiles_within(obs, 6))
 
 
+#: How much of a tool result one journal line quotes. The whole thing is in
+#: `tool_calls.jsonl`; the journal is what L3 reads, and §1.2 caps it at 16 KB a day.
+JOURNAL_RESULT_CHARS = 96
+
+
+def _journal_call_line(row: dict, tick: int) -> str:
+    """`t812 attack(serial=0x40001234) -> killed: …` — one tool call, for L3 only.
+
+    Arguments are rendered rather than dropped because §2.3's whole point is that the
+    reflection can tell "walked to the banker three times" from "walked three times".
+    The tick comes from the day's clock and not from the row: `tool_calls.jsonl` has
+    never carried one (`tools/runner.py:222-243`), and C21 says its shape does not
+    change for Phase 2.
+    """
+    args = ", ".join(f"{k}={v}" for k, v in (row.get("tool_input") or {}).items())
+    head = (row.get("result_text") or "").split("\n")[0][:JOURNAL_RESULT_CHARS]
+    return (f"t{tick} {row.get('tool_name') or '?'}({args}) -> "
+            f"{row.get('outcome_kind') or '?'}: {head}")
+
+
+def _journal_wake_line(row: dict) -> str:
+    """`t812 [wake] damage · banked 466 deaths 0 kills 4` — the shape of the day."""
+    line = (f"t{row.get('tick', 0)} [wake] {row.get('event')} · "
+            f"banked {row.get('banked')} deaths {row.get('deaths')} "
+            f"kills {row.get('kills')} carried {row.get('carried')}")
+    alarms = row.get("alarms") or []
+    if alarms:
+        line += " · alarms: " + "; ".join(str(a) for a in alarms)
+    return line
+
+
 def _kills(loop: Any) -> int:
     return int(getattr(getattr(loop, "sensed", None), "kills", 0) or 0)
 
@@ -1213,6 +1340,8 @@ def run(
     seg: int = 0,
     snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
     memory: Any = None,
+    reflect: Any = None,
+    precheck: Any = None,
 ) -> DayRun:
     """Stage a world, live a day in it, and write down what it cost (§2, §8.3).
 
@@ -1330,19 +1459,49 @@ def run(
     controller = (controller_cls or DayController)(
         loop, goal=scenario.goal, judge=scenario.verdict, log=log,
         day_ticks=day_ticks, wall_s=scenario.wall_s,
-        idle_wake_ticks=idle_wake_ticks, memory=memory,
+        idle_wake_ticks=idle_wake_ticks, memory=memory, reflect=reflect,
         resume=resume, resume_path=log.path(resume_mod.RESUME_NAME),
         snapshot_ticks=snapshot_ticks, seg=seg)
 
-    if on_tool_call is not None and isinstance(log, WatchingLogger):
-        log.on_tool_call = lambda row, turn: on_tool_call(
-            row, turn, scenario.verdict(loop.snapshot().obs), controller)
+    if reflect is not None and getattr(reflect, "cost_fn", None) is None:
+        # §12 R8. L3 runs on its own SDK client, so its bill never reaches this day's
+        # `ResultMessage.total_cost_usd`; folding it in here is what keeps the day's cap
+        # honest. Assigned rather than passed to the constructor because the reflector is
+        # built before the controller exists — P2-D left the field for exactly this.
+        reflect.cost_fn = controller.note_side_cost
+
+    # §9.1's `reflex.jsonl`: the file PHASE1-IMPL §10 asked for, that P2-A built into
+    # `BodyLoop` and that nothing had yet given a sink. Without it §9's distillation
+    # cannot tell what the body did from what the model decided, and that is the one
+    # column that cannot be added afterwards.
+    if isinstance(log, WatchingLogger) or hasattr(log, "append_jsonl"):
+        loop.reflex_log = lambda row: log.append_jsonl("reflex.jsonl", row)
+
+    # Every tool-call row reaches the day: the journal L3 reads is written from it, and
+    # §2.2's two per-call triggers are counted off it. Chained rather than assigned, so
+    # a caller's own printer (`scripts/run_day.py`) still gets its line — and the day's
+    # hook runs FIRST, so a printer that raises cannot cost a reflection its trigger.
+    if isinstance(log, WatchingLogger):
+        printer = on_tool_call
+        verdict_of = lambda: scenario.verdict(loop.snapshot().obs)  # noqa: E731
+
+        def _row_written(row: dict, turn: int) -> None:
+            controller.note_call(row)
+            if printer is not None:
+                printer(row, turn, verdict_of(), controller)
+
+        log.on_tool_call = _row_written
 
     try:
         loop.start()
         loop.wait_ready(STOP_TIMEOUT_S)
         snapshot = loop.snapshot()
         baseline = scenario.baseline(snapshot.obs)
+        # D7's reading, taken before the model exists. §8.5 makes B6's D1 the control
+        # for its own D2, and that is only true if the pocket started clean; the number
+        # goes in the record so a reader can check the claim without having been there.
+        from ..judge import leftovers as _leftovers
+        meta["leftovers_at_start"] = _leftovers(snapshot.obs)
         if not baseline.passed:
             controller.close()
             return _finish_day(loop, controller, log, meta, started, body=body,
@@ -1378,13 +1537,26 @@ def run(
         # writes those keys as null, which is the honest answer for a day with no GM.
         controller.scene = attached
         try:
-            result = backend.run_day(system=system, goal=scenario.goal, tools=tools,
-                                     runner=runner, day=controller,
-                                     max_turns=scenario.max_turns, log=log)
-            waited = controller.wait_out_reflex()
+            # §8.2: a restart asserts what it restored BEFORE the model is called at
+            # all. After `attach`, because the rows about the world need the scene;
+            # before `run_day`, because a day that restored the wrong character would
+            # produce a verdict that is a lie rather than a result. Inside this `try`,
+            # so the failing path still closes the GM session it opened.
+            failed = None
+            if precheck is not None:
+                checked = precheck(loop, controller, attached)
+                if checked is not None:
+                    meta["restart_check"] = checked
+                    if not checked.get("passed", True):
+                        failed = EpisodeResult(turns=0, tool_calls=0,
+                                               stop="restart_failed")
+            result = failed or backend.run_day(
+                system=system, goal=scenario.goal, tools=tools,
+                runner=runner, day=controller, max_turns=scenario.max_turns, log=log)
+            waited = 0 if failed is not None else controller.wait_out_reflex()
             meta["grace_ticks_waited"] = waited
             verdict = scenario.verdict(loop.snapshot().obs)
-            if confirm is not None:
+            if confirm is not None and failed is None:
                 # Still inside the `try`: the second reading needs the body logged in and
                 # the day's own GM session, and both are closed by the `finally` below.
                 # A second opinion is never allowed to cost the day it was asked about.
@@ -1408,6 +1580,7 @@ def run(
 
 def _finish_day(loop, controller, log, meta, started, *, result, verdict, baseline, body):
     """`meta.json` for a day: the episode's block, plus §8.3's."""
+    _close_reflection(controller, meta)
     rows = log.read_jsonl("tool_calls.jsonl")
     banked = [r.get("judge_value_after") for r in rows]
     running_max = max([v for v in banked if isinstance(v, int)]
@@ -1457,6 +1630,41 @@ def _finish_day(loop, controller, log, meta, started, *, result, verdict, baseli
     log.meta(meta)
     return DayRun(result=result, verdict=verdict, baseline=baseline,
                   running_max=running_max, log=log, meta=log.read_meta(), day=day_meta)
+
+
+def _close_reflection(controller, meta: dict) -> None:
+    """§2.2 trigger 1, and the one reflection a day WAITS for (§2.4).
+
+    Before `meta.json` is written and before the run directory stops being written to,
+    because what this round writes to `lessons/` is what B6 measures the next day — and
+    a daemon thread that outlived neither would take it with the process. The wait is
+    bounded by `REFLECT_JOIN_S` inside the reflector; `meta.reflect.joined` says whether
+    it finished, which is a different fact from `fired`.
+
+    `memory` gets its own block whether or not there is a reflector, because §12 R11
+    wants the day's closing file count next to its opening one: a D2 that read a memory
+    D1 never wrote is a broken pair, and the two `stat()` readings are how a reader sees
+    it without opening the directory.
+    """
+    reflector = getattr(controller, "reflect", None)
+    if reflector is not None:
+        try:
+            meta["reflect"] = reflector.end_of_day(controller)
+        except Exception as exc:  # noqa: BLE001 - a reflection never fails a day
+            meta["reflect"] = {"enabled": True,
+                               "error": f"{type(exc).__name__}: {exc}"}
+        meta.setdefault("reflect", {})["controller_errors"] = int(
+            getattr(controller, "reflect_errors", 0) or 0)
+    store = getattr(controller, "memory", None)
+    if store is not None and hasattr(store, "stat"):
+        try:
+            block = dict(meta.get("memory") or {})
+            block["at_end"] = store.stat()
+            block["errors"] = int(getattr(controller, "memory_errors", 0) or 0)
+            meta["memory"] = block
+        except Exception:  # noqa: BLE001
+            pass
+    meta["side_cost_usd"] = round(float(getattr(controller, "side_cost_usd", 0.0)), 6)
 
 
 #: §3.3. Top-level fields that are the SUM over segments rather than the last

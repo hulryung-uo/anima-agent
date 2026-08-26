@@ -34,6 +34,7 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -45,11 +46,36 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, not an installed entry po
 from anima_agent.controller import day as day_mod  # noqa: E402
 from anima_agent.controller import resume as resume_mod  # noqa: E402
 from anima_agent.controller.episode import WatchingLogger  # noqa: E402
+from anima_agent.judge import bank_deposit  # noqa: E402
 from anima_agent.scenarios import mock_day, warrior_day  # noqa: E402
 from anima_agent.staging import warrior as staging  # noqa: E402
 from anima_agent.tools.v1 import TOOLS_V1  # noqa: E402
 
 SCENARIO_NAMES = ("mock_day", "warrior_day")
+
+#: Where `memory/<persona>/` lives. Outside `runs/`, deliberately: a run directory is
+#: made per run and a memory outlives them (§1.2, and §12 R11's whole risk).
+MEMORY_ROOT = REPO_ROOT / "memory"
+
+#: §1.2's four facts and nothing else — name, job, shard, fixture. No date and no run
+#: id, because §13 C14 requires `identity.md` to be byte-identical on D1 and D2 and B6
+#: is the measurement of exactly those two days.
+IDENTITY = {
+    "warrior_day": (
+        "# Anima\n"
+        "A warrior. Katana, plate, bandages; strength before dexterity.\n"
+        "Shard: ServUO at {shard}.\n"
+        "Where you live: a staked pocket around a stand, with a banker, a healer, "
+        "an ironworker and a blacksmith on the four walkable rays out of it.\n"
+    ),
+    "mock_day": (
+        "# Anima\n"
+        "A warrior. Katana, plate, bandages; strength before dexterity.\n"
+        "Shard: none — a simulated pocket.\n"
+        "Where you live: a stand with prey on the diagonals and a bank box "
+        "within walking distance.\n"
+    ),
+}
 
 #: How much of a tool result to show on one line. The whole thing is in the log.
 LINE_WIDTH = 88
@@ -91,6 +117,107 @@ def build_scenario(name: str, args, run_dir):
         )
         return b1.scenario, b1
     raise SystemExit(f"unknown scenario {name!r} (have: {', '.join(SCENARIO_NAMES)})")
+
+
+def persona_of(args) -> str:
+    """`anima@127.0.0.1-2594` — §1.2's "character name plus shard".
+
+    The shard is in the name because a coordinate is only true on one of them:
+    `places.md`'s "the banker at (3719,2220)" is a fact ABOUT a shard, and a persona
+    shared across two would be a memory that lies half the time. The colon in §1.2's
+    example is a directory separator on enough systems to be worth not having.
+    """
+    if args.persona:
+        return args.persona
+    if args.scenario == "warrior_day":
+        return f"anima@{args.host}-{args.port}"
+    return f"anima@mock-{args.seed}"
+
+
+def open_memory(args, log, *, scenario_name: str):
+    """`(store, note)` — §1.2's directory, opened, or `(None, None)` for `--memory none`.
+
+    Three values, and the third is the one B6 needs. `none` is Phase 1's day: no store,
+    nineteen verbs, no reflection, `system_prompt_sha` unchanged. `fresh` empties the
+    persona directory first and is what D1 and the D2' control both run — §8.5 puts them
+    on the SAME switch on purpose, so the control differs from D1 in nothing at all. A
+    path carries a memory in, and that is D2.
+
+    `identity.md` is written on every arm that has a store, by the harness, from
+    `IDENTITY` above — §1.2's one harness-authored file, and the reason §13 C14 forbids
+    a date in it: D1 and D2 must be able to differ in what was LEARNED and in nothing
+    else.
+    """
+    if args.memory == "none":
+        return None, None
+    from anima_agent.memory.store import MemoryStore, set_active
+
+    root = Path(args.memory_root)
+    persona = persona_of(args)
+    if args.memory == "fresh":
+        home = root / persona
+        note = f"fresh: {persona}"
+        if home.exists():
+            # Moved rather than deleted. §12 R11 is about a memory being silently
+            # polluted, and a `fresh` that destroys yesterday's evidence is the same
+            # accident pointed the other way: the pair D1/D2 is only readable afterwards
+            # if D1's files still exist somewhere.
+            keep = root / ".previous" / f"{persona}-{log.run_id}"
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(home), str(keep))
+            note = f"fresh: {persona} (previous moved to {keep.relative_to(root)})"
+    else:
+        home = Path(args.memory)
+        if not home.is_absolute():
+            home = root / args.memory
+        persona = home.name
+        note = f"carried: {home}"
+    store = MemoryStore(home, persona, run_id=log.run_id, model=args.model,
+                        log_path=log.path("memory.jsonl"))
+    identity = IDENTITY.get(scenario_name)
+    if identity:
+        store.set_identity(identity.format(shard=f"{args.host}:{args.port}"))
+    set_active(store)
+    return store, note
+
+
+def open_reflector(args, store, log):
+    """§2's `Reflector`, or `None`.
+
+    Off with the memory it would write into (§2.4's last paragraph, C20): a control arm
+    that paid L3's bill and threw the output away would put the cost difference on the
+    wrong side of B6. `--no-reflect` is the other way to turn it off, and it is an
+    EXPERIMENT CHANGE — a `--memory fresh` day without reflection is not D1.
+    """
+    if store is None or not args.reflect:
+        return None
+    from anima_agent.cognition.reflect import ClaudeReflectionProducer, Reflector
+
+    producer = ClaudeReflectionProducer(model=args.reflect_model,
+                                        effort=args.reflect_effort,
+                                        cli_path=args.cli_path)
+    return Reflector(store, producer, log=log, run_id=log.run_id,
+                     model=args.reflect_model, effort=args.reflect_effort)
+
+
+def condition_tools(args, store):
+    """Nineteen verbs or twenty-five, and which prompt goes with them (§5.1).
+
+    The tool set and the prompt move TOGETHER and are not two flags: three sentences
+    about verbs the day does not have would be three sentences of fiction, and a day
+    with the verbs and not the sentences would never be told that `remember` is the only
+    thing that outlives it. `--tools` names the pair.
+    """
+    if args.tools == "v1":
+        return TOOLS_V1, None, None
+    from anima_agent.scenarios.base import SYSTEM_PROMPT_DAY_MIND
+    from anima_agent.tools.v2 import TOOLS_V2
+
+    note = None
+    if store is None:
+        note = ("--tools v2 with --memory none: the six memory verbs will refuse, "
+                "because there is no store for them to write to")
+    return TOOLS_V2, SYSTEM_PROMPT_DAY_MIND, note
 
 
 def build_backend(args, state=None):
@@ -187,6 +314,70 @@ def restart_scenario(args, log, state, prior):
     b1.restart_meta = restart_meta
     b1.seg = seg
     return scenario, b1
+
+
+def make_precheck(state, store, restart_meta: dict, run_dir: Path):
+    """§8.2's eight rows, run after `attach` and before the model (see `day.run`).
+
+    Everything it needs is a value somebody else already read: `restart_check` itself
+    observes nothing, which is what lets `tests/test_resume_restore.py` judge a canned
+    restart with the same function that judges a live one. The two readings that only
+    exist here are the world's (`banked_obs`/`carried_obs` off the fresh observation)
+    and the goal's — and the goal comes from `memory/goals.md`, not from the snapshot,
+    because the point of the row is that the FILE survived the process.
+    """
+    if state is None:
+        return None
+
+    def precheck(loop, controller, attached) -> dict:
+        snapshot = loop.snapshot()
+        obs = getattr(snapshot, "obs", None)
+        verdict = bank_deposit(obs, min_gold=0) if obs is not None else None
+        goal = resume_mod._current_goal_text(store)  # noqa: SLF001 - resume owns the read
+        orphans = (restart_meta.get("orphans") or {})
+        bridge_log = restart_meta.get("bridge_log")
+        text = ""
+        if bridge_log and Path(bridge_log).exists():
+            text = Path(bridge_log).read_text(encoding="utf-8", errors="replace")
+        pack, ground = _cursor_candidates(obs)
+        out = resume_mod.restart_check(
+            state,
+            player_serial=getattr(snapshot, "player_serial", None),
+            banked_obs=0 if verdict is None else int(verdict.banked),
+            carried_obs=0 if verdict is None else int(verdict.carried),
+            controller=controller, sensed=loop.sensed, goal_current=goal,
+            orphan_pids_alive=orphans.get("alive") or (),
+            bridge_log_text=text,
+            pack_serials=pack, ground_serials=ground)
+        (run_dir / "restart_check.json").write_text(
+            json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")
+        for name in resume_mod.CHECKS:
+            row = out["checks"][name]
+            print(f"  restart_check {name:<11} {'ok ' if row['ok'] else 'FAIL'} "
+                  f"{row['detail']}", flush=True)
+        return out
+
+    return precheck
+
+
+def _cursor_candidates(obs) -> tuple[list[int], list[int]]:
+    """C8: what is in the pack and what is on the ground, for `lost_on_cursor`.
+
+    Not a check and never fails the restart — where ServUO puts a cursor-held item at
+    logout has not been measured on this shard, and §12 R3 says the honest move is to
+    record which of the two it was rather than to assert one.
+    """
+    pack: list[int] = []
+    ground: list[int] = []
+    if obs is None:
+        return pack, ground
+    for item in getattr(obs, "items", None) or ():
+        serial = getattr(item, "serial", None)
+        if serial is None:
+            continue
+        container = getattr(item, "container", None) or getattr(item, "parent", None)
+        (ground if container in (None, 0) else pack).append(int(serial))
+    return pack, ground
 
 
 def _args_text(args: dict) -> str:
@@ -303,6 +494,23 @@ def main(argv: list[str] | None = None) -> int:
                       help="§12 R5: the CLI's own --autocompact, passed through. "
                            "Leaving it alone is the registered condition; setting it "
                            "is an experiment change")
+    mind = parser.add_argument_group("memory, knowledge and reflection — B6 (§1, §2, §5)")
+    mind.add_argument("--tools", default="v1", choices=("v1", "v2"),
+                      help="v1 is Phase 1's nineteen verbs and Phase 1's prompt, byte "
+                           "for byte; v2 adds §1.4's six and §5.1's three sentences")
+    mind.add_argument("--memory", default="none", metavar="fresh|DIR|none",
+                      help="§8.5: 'none' keeps nothing (Phase 1's day), 'fresh' starts "
+                           "an empty persona directory (D1 and the D2' control), a path "
+                           "carries one in (D2)")
+    mind.add_argument("--memory-root", default=str(MEMORY_ROOT))
+    mind.add_argument("--persona", default=None,
+                      help="§1.2's <persona>; defaults to name@shard")
+    mind.add_argument("--no-reflect", dest="reflect", action="store_false",
+                      help="§2: run the day without L3. An experiment change — a day "
+                           "with a memory and no reflection is not D1")
+    mind.add_argument("--reflect-model", default="claude-opus-5")
+    mind.add_argument("--reflect-effort", default="high",
+                      choices=["low", "medium", "high", "xhigh", "max"])
     world = parser.add_argument_group("the staged pocket (§7)")
     world.add_argument("--ettins", type=int, default=2)
     world.add_argument("--prey-gap", type=int, default=4)
@@ -353,12 +561,41 @@ def main(argv: list[str] | None = None) -> int:
     backend = build_backend(args, state)
     Narrating.quiet = args.quiet
 
+    # §5.1 and §1.5, in this order: the store first because the prompt and the tool set
+    # are chosen with it in hand, and both before anything is printed, so the header
+    # says which of §8.5's three arms this day is.
+    store, memory_note = open_memory(args, log, scenario_name=scenario.name)
+    tools, mind_prompt, tools_note = condition_tools(args, store)
+    if mind_prompt is not None:
+        scenario = dataclasses.replace(scenario, system_prompt_template=mind_prompt)
+    reflector = open_reflector(args, store, log)
+    if store is not None:
+        # §12 R11: the condition is ASSERTED before the model runs, the way `baseline`
+        # asserts the pack. "D1 started empty" is a claim about a directory, and the
+        # only moment it can honestly be made is this one.
+        opening_stat = store.stat()
+        log.meta({"memory": {"enabled": True, "arm": args.memory,
+                             "home": str(store.root), "persona": store.persona,
+                             "at_start": opening_stat, "note": memory_note}})
+    else:
+        log.meta({"memory": {"enabled": False, "arm": "none"}})
+
     print(f"=== {scenario.name} · {backend.name} {args.model} effort={args.effort} "
           f"· day_ticks={scenario.day_ticks} tick_s={scenario.tick_s:g} "
           f"idle={args.idle_wake_ticks} cap=${backend.max_budget_usd:g}"
           f"{' · tag=' + args.tag if args.tag else ''}", flush=True)
     print(f"goal: {scenario.goal}", flush=True)
-    print(f"tools: {len(TOOLS_V1)}", flush=True)
+    print(f"tools: {len(tools)} ({args.tools})", flush=True)
+    if store is None:
+        print("memory: none · reflect: off", flush=True)
+    else:
+        print(f"memory: {store.root} · {opening_stat['files']} files "
+              f"{opening_stat['bytes']}B {opening_stat['lessons']} lessons "
+              f"· sha {opening_stat['sha256'][:12]}"
+              f" · reflect: {'on' if reflector is not None else 'off'}", flush=True)
+    for note in (memory_note, tools_note):
+        if note:
+            print(f"  ! {note}", flush=True)
     if state is not None:
         print(f"resume: arm={args.arm} seg={state.seg + 1} "
               f"tick {state.ticks_done}/{state.day_ticks} "
@@ -369,7 +606,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"goal in flight: {state.goal_current!r}", flush=True)
 
     t0 = time.time()
-    run = day_mod.run(scenario, backend, log=log, tools=TOOLS_V1, tag=args.tag,
+    run = day_mod.run(scenario, backend, log=log, tools=tools, tag=args.tag,
                       idle_wake_ticks=args.idle_wake_ticks,
                       controller_cls=Narrating,
                       on_tool_call=make_printer(args.quiet),
@@ -378,8 +615,15 @@ def main(argv: list[str] | None = None) -> int:
                       confirm=None if b1 is None else b1.confirm,
                       resume=state, snapshot_ticks=args.snapshot_ticks,
                       seg=0 if state is None else int(state.seg) + 1,
+                      memory=store, reflect=reflector,
+                      precheck=make_precheck(state, store,
+                                             getattr(b1, "restart_meta", {}) or {},
+                                             Path(log.run_dir)),
                       extra_meta=_restart_meta(args, state, b1))
     wall = time.time() - t0
+    if store is not None:
+        from anima_agent.memory.store import set_active
+        set_active(None)
 
     verdict, result, day = run.verdict, run.result, run.day
     usage = result.usage or {}
@@ -401,6 +645,26 @@ def main(argv: list[str] | None = None) -> int:
     print(f"usage: in={usage.get('input_tokens')} out={usage.get('output_tokens')} "
           f"cache_read={usage.get('cache_read_input_tokens')} "
           f"cache_create={usage.get('cache_creation_input_tokens')}")
+    reflect_meta = run.meta.get("reflect") or {}
+    if reflect_meta.get("enabled"):
+        print(f"reflect: fired={reflect_meta.get('fired')} "
+              f"skipped={reflect_meta.get('skipped')} "
+              f"errors={reflect_meta.get('errors')} "
+              f"fallbacks={reflect_meta.get('fallbacks')} "
+              f"written={reflect_meta.get('written')} "
+              f"(lessons {reflect_meta.get('lessons_written')}) "
+              f"· ${reflect_meta.get('cost_usd', 0):.4f} "
+              f"· waited {reflect_meta.get('waited_s')}s joined={reflect_meta.get('joined')}")
+        if reflect_meta.get("fallbacks"):
+            print("  ! check (m): a lesson this day was written by the fallback, "
+                  "not by the model")
+    mem_meta = run.meta.get("memory") or {}
+    if mem_meta.get("enabled"):
+        start, end = mem_meta.get("at_start") or {}, mem_meta.get("at_end") or {}
+        print(f"memory: {start.get('files')}→{end.get('files')} files · "
+              f"{start.get('bytes')}→{end.get('bytes')} B · "
+              f"{start.get('lessons')}→{end.get('lessons')} lessons · "
+              f"errors={mem_meta.get('errors')}")
     if day.get("reflex_fired"):
         print("reflexes: " + " · ".join(
             f"{name} ×{n} ({day['reflex_held_ticks'].get(name, 0)} ticks)"

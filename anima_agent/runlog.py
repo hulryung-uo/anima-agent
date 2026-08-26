@@ -112,6 +112,17 @@ class RunLogger:
         self._append(self.day_path, row)
         return row
 
+    def append_jsonl(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
+        """One row of any other JSONL in the run directory (`reflex.jsonl`, §9.1).
+
+        `tool_call`/`turn`/`day` stay named methods because their shape is frozen and a
+        reader has to be able to find who writes them. This is the general door, for the
+        files PHASE2-IMPL §9.1 adds whose writers live outside this package.
+        """
+        row = {"run_id": self.run_id, "ts": _now_iso(), **record}
+        self._append(self.path(name), row)
+        return row
+
     def write_text(self, name: str, text: str) -> Path:
         """system_prompt.txt, tools.json, transcript.jsonl, ..."""
         p = self.path(name)

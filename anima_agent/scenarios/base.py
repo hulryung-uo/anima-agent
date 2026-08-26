@@ -86,9 +86,32 @@ corpse you made, an alarm, or a stretch of nothing. Between wakings you are not 
 before you explain a change in your hp or your position to yourself.
 """
 
+#: PHASE2-IMPL §5.1, verbatim. THREE sentences, appended only to a day that has the
+#: six memory verbs — so `--tools v1 --memory none` still renders `SYSTEM_PROMPT_DAY`
+#: byte for byte and its `system_prompt_sha` is still the five B1 days' (§0.2, §7.4).
+#:
+#: Like the seven above them these are facts and not procedure. What is deliberately
+#: absent is the whole of the method: WHAT to remember, WHEN to reflect, WHAT to look
+#: up, and how often. The third sentence exists for B4 and says only what `set_goal`
+#: is for — never when to call it — because a prompt that said when would make §8.3's
+#: intent clause a test of instruction-following.
+MIND_PROMPT = """\
+- What you write with remember is the only thing that outlives the day. Your senses do \
+not.
+- recall searches what you have written; wiki_search searches what this world's rules \
+say. They are different shelves and the results say which is which.
+- set_goal is how you tell your own body what you are in the middle of. If you are \
+interrupted, that sentence is what comes back with you.
+"""
+
 #: The whole prompt a day is run with. One string so that `system_prompt_sha` in
 #: `meta.json` names a file a reader can diff, rather than two halves joined somewhere.
 SYSTEM_PROMPT_DAY = SYSTEM_PROMPT + DAY_PROMPT
+
+#: The same day, run by something that can remember it (§5.1). A SECOND constant rather
+#: than a flag on the first, so that the two prompts are two files a reader can diff and
+#: two `system_prompt_sha` values a `meta.json` can be sorted by.
+SYSTEM_PROMPT_DAY_MIND = SYSTEM_PROMPT_DAY + MIND_PROMPT
 
 
 @dataclass(frozen=True)

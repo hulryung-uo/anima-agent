@@ -25,7 +25,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from .anima2 import obsview
-from .anima2.constants import GOLD_GRAPHIC
+from .anima2.constants import CORPSE_GRAPHIC, GOLD_GRAPHIC
+
+#: ServUO notoriety for something that will fight back (`obs/labels.py:76`). The four
+#: staged shops read 1; the Ettin reads 4. Used only by `leftovers` below.
+HOSTILE_NOTORIETY = frozenset({3, 4, 5, 6})
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,37 @@ def baseline(obs: Any, expected_gold: int) -> Verdict:
         problems.append(f"bank box 0x{box:08X} already visible")
     return Verdict(passed=not problems, banked=banked, carried=carried, box=box,
                    reason="; ".join(problems))
+
+
+def leftovers(obs: Any) -> dict:
+    """What the pocket was already holding when the day started (D7, PHASE2-IMPL §8.5).
+
+    `baseline` asserts the three things a bank trip needs — the gold is carried, nothing
+    is banked, no box is open. It has never asserted that the WORLD is clean, and D7 is
+    what that cost: staging wiped NPCs and not items, so day 5 of B1 inherited the
+    previous day's corpses and 496 gold with them (`RUNS.md:1456`). That was fixed after
+    the five days, and B6 is the benchmark that depends on the fix holding.
+
+    B6's design uses D1 — the day whose memory is empty — as the within-pair control for
+    D2. That is only valid if the two days start in the same world, so the pre-registered
+    rule is: every number here is 0 on D1, and a pair whose D1 shows residue is not a
+    pair. Read rather than asserted, because a reading in `meta.json` is checkable
+    afterwards by somebody who was not watching, and a fourth clause on `baseline` would
+    change what `fixture_failed` means for the five B1 days too.
+    """
+    corpses = [i for i in (getattr(obs, "items", None) or ())
+               if i.graphic == CORPSE_GRAPHIC]
+    hostiles = [m for m in (getattr(obs, "mobiles", None) or ())
+                if int(getattr(m, "notoriety", 0) or 0) in HOSTILE_NOTORIETY]
+    return {
+        "corpses": len(corpses),
+        "corpse_serials": [f"0x{i.serial:08X}" for i in corpses[:8]],
+        "ground_gold": obsview.ground_amount(obs, GOLD_GRAPHIC),
+        "hostiles": len(hostiles),
+        # One number a reader can compare across days without reading the list.
+        "clean": not corpses and not hostiles
+        and obsview.ground_amount(obs, GOLD_GRAPHIC) == 0,
+    }
 
 
 def bank_deposit_min(obs: Any, *, min_gold: int = 1) -> Verdict:

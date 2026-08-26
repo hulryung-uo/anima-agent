@@ -1,0 +1,363 @@
+"""`pairs.jsonl` — §9's schema, and the four things it exists to carry (§10).
+
+The schema is frozen HERE and not when a local model finally arrives, and §0's second
+paragraph says why: a column added in Phase 3 leaves every Phase 2 day without it, and
+Phase 2's days are the only days that will ever exist of the run that first had memory.
+
+So this file locks four claims, one per §9's "cannot be added later":
+
+1. **The kernel's verdict travels with the row.** `kernel_ok` is `day_class == ["model"]`
+   AND the two gold readings agreeing AND the day passing — three conditions, tested one
+   at a time, because a selector that read two of them would quietly train on a day the
+   GM disagreed about.
+2. **Credit is assigned over a window.** `attack` earns nothing; `loot` and `drop_into`
+   do. `banked_delta_k` looks ten calls ahead (§9.2's K), and the row for the `attack`
+   that started the chain gets the credit.
+3. **What the BODY did is labelled as the body's.** `reflex_active` comes out of
+   `reflex.jsonl` and nowhere else. Without it the row where hp jumped reads as the
+   model's doing.
+4. **`escalated` is false and present.** Phase 2 has no local model, so the field never
+   varies — writing it now is what makes Phase 2's and Phase 3's rows one dataset.
+
+And §9.3's selector: a day that is not `kernel_ok` contributes nothing, `body_error`
+rows are dropped outright, and `repeated` rows are capped at 15% of the output.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import distill as distill_mod  # noqa: E402
+
+RUN_ID = "warrior_day-20260826-000539"
+
+
+# --- a run directory, built by hand ----------------------------------------------------
+
+def write(run_dir: Path, name: str, rows: list[dict]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / name).write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def call(idx: int, tool: str, kind: str, banked: int, *, ts: str = "2026-08-26T10:00:00",
+         text: str = "", args: dict | None = None) -> dict:
+    return {
+        "run_id": RUN_ID, "ts": ts, "tool_call_idx": idx, "tool_name": tool,
+        "tool_input": args or {}, "obs_before": {}, "report_before": f"report {idx}",
+        "result_text": text or f"{kind}: something", "ok": kind != "body_error",
+        "outcome_kind": kind, "judge_value_after": banked, "judge_passed_after": False,
+        "duration_ms": 10, "journal_during": [],
+    }
+
+
+def turn(n: int, idxs: list[int], wake: int = 0) -> dict:
+    return {"run_id": RUN_ID, "turn": n, "message_id": f"msg_{n:02d}", "wake_idx": wake,
+            "tool_uses": [{"tool_use_id": f"toolu_{i}", "name": "mcp__uo__x",
+                           "input": {}, "tool_call_idx": i} for i in idxs]}
+
+
+def wake_row(idx: int, tick: int, *, event: str = "damage",
+             reinjected: list | None = None) -> dict:
+    return {"run_id": RUN_ID, "wake_idx": idx, "tick": tick, "event": event,
+            "event_data": {"hp": 96}, "turns": 3, "tool_calls": 4,
+            "reinjected": reinjected or [], "banked": 0, "deaths": 0, "kills": 2,
+            "carried": 0, "alarms": []}
+
+
+def meta(*, b1_passed: bool = True, judge2_read: bool = True,
+         disagreement: str | None = None, extra: dict | None = None) -> dict:
+    return {
+        "run_id": RUN_ID, "scenario": "warrior_day", "tag": "b6-p1-d2",
+        "tool_names": ["look", "attack", "loot", "drop_into"],
+        "backend": {"model": "claude-opus-5", "effort": "medium",
+                    "session_id": "b7c9296e"},
+        "verdict": {"passed": True, "banked": 2218, "carried": 0, "deaths": 0,
+                    "b1_passed": b1_passed},
+        "judge2": {"read": judge2_read, "banked_gm": 2218, "disagreement": disagreement},
+        "day": {"kills": 11, "spent_usd": 3.1, "watcher_alarms": []},
+        **(extra or {}),
+    }
+
+
+@pytest.fixture
+def run_dir(tmp_path):
+    """A clean day: four calls, one turn, one wake, no reflexes."""
+
+    def build(*, calls=None, m=None, day=None, turns=None, reflex=None):
+        path = tmp_path / RUN_ID
+        path.mkdir(parents=True, exist_ok=True)
+        calls = calls if calls is not None else [
+            call(0, "look", "no_change", 0),
+            call(1, "attack", "killed", 0),
+            call(2, "loot", "done", 0),
+            call(3, "drop_into", "done", 466),
+        ]
+        write(path, "tool_calls.jsonl", calls)
+        write(path, "turns.jsonl",
+              turns if turns is not None else [turn(1, [c["tool_call_idx"]
+                                                        for c in calls])])
+        write(path, "day.jsonl", day if day is not None else [wake_row(0, 812)])
+        # Removed rather than skipped when there is none: the fixture is called twice
+        # in one test, and a `reflex.jsonl` left behind by the first call is exactly the
+        # contamination the second call is asserting the absence of.
+        (path / "reflex.jsonl").unlink(missing_ok=True)
+        if reflex is not None:
+            write(path, "reflex.jsonl", reflex)
+        (path / "meta.json").write_text(json.dumps(m or meta()), encoding="utf-8")
+        return path
+
+    return build
+
+
+# --- the schema ------------------------------------------------------------------------
+
+def test_every_row_carries_the_schema_the_observation_the_action_and_the_result(run_dir):
+    pairs = distill_mod.distill(run_dir())
+
+    assert len(pairs) == 4
+    for row in pairs:
+        assert row["schema"] == "pairs/1"
+        assert row["run_id"] == RUN_ID and row["phase"] == 2
+        assert set(row["observation"]) == {"report_before", "wake_line", "memory_lines",
+                                           "exposed_tools"}
+        assert set(row["action"]) == {"tool", "input"}
+        assert set(row["result"]) == {"outcome_kind", "text_head"}
+    assert [r["action"]["tool"] for r in pairs] == ["look", "attack", "loot", "drop_into"]
+    assert pairs[0]["turn"] == 1 and pairs[0]["message_id"] == "msg_01"
+    assert pairs[0]["wake_idx"] == 0 and pairs[0]["tick"] == 812
+
+
+def test_ok_is_about_the_worlds_answer_and_not_about_the_models_luck(run_dir):
+    """§9.2: `blocked`/`refused`/`no_offer` are information, and are labelled false so
+    a negative pool can use them. `body_error` is false for a different reason."""
+    calls = [call(0, "walk_to", "blocked", 0), call(1, "vendor_buy", "no_offer", 0),
+             call(2, "attack", "killed", 0), call(3, "loot", "body_error", 0)]
+    pairs = distill_mod.distill(run_dir(calls=calls))
+    assert [p["labels"]["ok"] for p in pairs] == [False, False, True, False]
+    assert [p["labels"]["kind"] for p in pairs] == ["blocked", "no_offer", "killed",
+                                                    "body_error"]
+
+
+def test_escalated_is_false_and_present_on_every_phase_2_row(run_dir):
+    """§9's third missing column. Phase 2 never escalates; the field exists anyway."""
+    for row in distill_mod.distill(run_dir()):
+        assert row["labels"]["escalated"] is False
+        assert row["labels"]["escalation_reason"] is None
+        assert row["labels"]["decided_by"] == "claude-opus-5"
+
+
+# --- 1. the kernel's verdict -----------------------------------------------------------
+
+def test_kernel_ok_needs_all_three_conditions(run_dir):
+    clean = distill_mod.distill(run_dir())
+    assert clean[0]["labels"]["kernel_ok"] is True
+    assert clean[0]["labels"]["day_class"] == ["model"]
+    assert clean[0]["labels"]["judge2_agrees"] is True
+    assert clean[0]["labels"]["day_verdict"]["banked_final"] == 2218
+
+
+def test_a_day_the_second_reading_disagreed_about_is_not_kernel_ok(run_dir):
+    pairs = distill_mod.distill(run_dir(m=meta(disagreement="box 2218 vs obs 1750")))
+    assert pairs[0]["labels"]["judge2_agrees"] is False
+    assert pairs[0]["labels"]["kernel_ok"] is False
+
+
+def test_a_day_that_did_not_pass_is_not_kernel_ok(run_dir):
+    pairs = distill_mod.distill(run_dir(m=meta(b1_passed=False)))
+    assert pairs[0]["labels"]["kernel_ok"] is False
+
+
+def test_a_day_a_classification_check_fired_on_is_not_kernel_ok(run_dir):
+    """Check (l): `bridge_restarts > 0`. The day may still have banked; the point is
+    that the kernel would not call it a good day, and §9.3 reads only this field."""
+    pairs = distill_mod.distill(run_dir(m=meta(extra={"bridge_restarts": 2})))
+    assert "l" in pairs[0]["labels"]["day_class"]
+    assert pairs[0]["labels"]["kernel_ok"] is False
+
+
+def test_a_mock_day_has_no_second_reading_and_is_not_kernel_ok_for_that_reason(run_dir):
+    """`judge2_agrees` is `None`, not `True`. "Nothing disagreed" and "two readings
+    agreed" are different facts and only the second is evidence."""
+    m = meta()
+    m.pop("judge2")
+    pairs = distill_mod.distill(run_dir(m=m))
+    assert pairs[0]["labels"]["judge2_agrees"] is None
+    assert pairs[0]["labels"]["kernel_ok"] is False
+
+
+# --- 2. credit assignment --------------------------------------------------------------
+
+def test_banked_delta_is_the_step_and_banked_delta_k_is_the_window(run_dir):
+    """§9.2. `attack` moves nothing by itself; the deposit ten calls later is what it
+    earned, and a reward that only read `banked_delta` would score the kill zero."""
+    pairs = distill_mod.distill(run_dir())
+    by_tool = {p["action"]["tool"]: p["labels"] for p in pairs}
+
+    assert by_tool["attack"]["banked_delta"] == 0
+    assert by_tool["attack"]["banked_delta_k"] == 466
+    assert by_tool["drop_into"]["banked_delta"] == 466
+    assert by_tool["drop_into"]["banked_delta_k"] == 0
+
+
+def test_the_window_is_ten_calls_and_a_deposit_beyond_it_is_not_credited(run_dir):
+    """K = 10, from B1's measured kill→box distance. The eleventh call is out."""
+    calls = [call(0, "attack", "killed", 0)]
+    calls += [call(i, "look", "no_change", 0) for i in range(1, 12)]
+    calls.append(call(12, "drop_into", "done", 900))
+    pairs = distill_mod.distill(run_dir(calls=calls, turns=[turn(1, list(range(13)))]))
+
+    assert distill_mod.CREDIT_K == 10
+    assert pairs[0]["action"]["tool"] == "attack"
+    assert pairs[0]["labels"]["banked_delta_k"] == 0, "the deposit is twelve calls away"
+    assert pairs[2]["labels"]["banked_delta_k"] == 900, "and ten away from this one"
+
+
+def test_reward_is_one_when_the_window_earned_and_a_fifth_when_it_only_worked(run_dir):
+    calls = [call(0, "attack", "killed", 0), call(1, "drop_into", "done", 466),
+             call(2, "look", "no_change", 466), call(3, "walk_to", "blocked", 466)]
+    pairs = distill_mod.distill(run_dir(calls=calls))
+    assert [p["labels"]["reward"] for p in pairs] == [1.0, 0.2, 0.2, 0.0]
+
+
+# --- 3. what the body did --------------------------------------------------------------
+
+def test_reflex_active_comes_from_reflex_jsonl_and_from_nowhere_else(run_dir):
+    """§9's fourth missing column. With the file, the call made while `survive` held
+    the body is labelled; without it, the same row says the model did it."""
+    reflex = [
+        {"ts": "2026-08-26T10:00:05", "tick": 500, "reflex": "survive",
+         "phase": "flee", "action": "took", "args": {}, "obs_digest": "abc123abc123"},
+        {"ts": "2026-08-26T10:00:09", "tick": 510, "reflex": "survive",
+         "phase": "bandage", "action": "bandage", "args": {"serial": 1},
+         "obs_digest": "abc123abc123"},
+        {"ts": "2026-08-26T10:00:20", "tick": 540, "reflex": "survive",
+         "phase": "idle", "action": "released", "args": {},
+         "obs_digest": "abc123abc123"},
+    ]
+    calls = [call(0, "look", "no_change", 0, ts="2026-08-26T10:00:01"),
+             call(1, "attack", "interrupted", 0, ts="2026-08-26T10:00:10"),
+             call(2, "loot", "done", 0, ts="2026-08-26T10:00:30")]
+
+    with_file = distill_mod.distill(run_dir(calls=calls, reflex=reflex))
+    assert [p["labels"]["reflex_active"] for p in with_file] == [None, "survive", None]
+
+    without = distill_mod.distill(run_dir(calls=calls))
+    assert [p["labels"]["reflex_active"] for p in without] == [None, None, None], (
+        "this is the state Phase 1 shipped in, and the reason §13 C4 called it a defect")
+
+
+def test_interrupted_by_names_the_reflex_that_cut_the_call_short(run_dir):
+    calls = [call(0, "attack", "interrupted", 0,
+                  text="interrupted by survive: hp 39/150, 3 hostiles within 6")]
+    pairs = distill_mod.distill(run_dir(calls=calls))
+    assert pairs[0]["labels"]["interrupted_by"] == "survive"
+
+
+def test_after_restart_marks_the_rows_the_second_process_wrote(run_dir):
+    """B4's seam. C15 seeds `tool_call_idx` from `resume.json`, so the boundary is a
+    number on the counter and not a timestamp."""
+    m = meta(extra={"segments": [{"seg": 0, "tool_calls": 2}, {"seg": 1}]})
+    pairs = distill_mod.distill(run_dir(m=m))
+    assert [p["labels"]["after_restart"] for p in pairs] == [False, False, True, True]
+
+
+def test_memory_hit_reads_what_the_harness_put_in_the_message(run_dir):
+    """§9.2, and §7.4 rule 3's discipline applied to a label: what the harness WROTE
+    into the wake is a fact it recorded, and what a reader sees in a transcript is not."""
+    day = [wake_row(0, 812, reinjected=["lessons/two-at-once-took-me-to-39.md"])]
+    hit = distill_mod.distill(run_dir(day=day))
+    assert all(p["labels"]["memory_hit"] for p in hit)
+
+    cold = distill_mod.distill(run_dir())
+    assert not any(p["labels"]["memory_hit"] for p in cold)
+
+
+def test_wiki_hit_looks_back_five_calls(run_dir):
+    calls = [call(0, "wiki_search", "done", 0), call(1, "look", "no_change", 0),
+             call(2, "walk_to", "arrived", 0)]
+    calls += [call(i, "look", "no_change", 0) for i in range(3, 9)]
+    pairs = distill_mod.distill(run_dir(calls=calls, turns=[turn(1, list(range(9)))]))
+    assert pairs[0]["labels"]["wiki_hit"] is False, "its own call does not count"
+    assert pairs[2]["labels"]["wiki_hit"] is True
+    assert pairs[8]["labels"]["wiki_hit"] is False, "six calls later it is out of view"
+
+
+# --- §9.3's selector -------------------------------------------------------------------
+
+def test_the_selector_takes_only_days_the_kernel_liked(run_dir):
+    good = distill_mod.distill(run_dir())
+    bad = distill_mod.distill(run_dir(m=meta(b1_passed=False)))
+    chosen = distill_mod.select(good + bad)
+
+    assert chosen["stats"]["in"] == 8
+    assert chosen["stats"]["dropped_not_kernel_ok"] == 4
+    assert chosen["stats"]["out"] == 4
+    assert all(p["labels"]["kernel_ok"] for p in chosen["pairs"])
+
+
+def test_body_error_rows_are_dropped_outright(run_dir):
+    """§9.3 rule 2: a harness that blew up is not a decision to learn from — not even
+    as a negative example."""
+    calls = [call(0, "look", "no_change", 0), call(1, "attack", "body_error", 0),
+             call(2, "loot", "done", 0), call(3, "drop_into", "done", 466)]
+    chosen = distill_mod.select(distill_mod.distill(run_dir(calls=calls)))
+    assert chosen["stats"]["dropped_body_error"] == 1
+    assert "body_error" not in [p["labels"]["kind"] for p in chosen["pairs"]]
+
+
+def test_repeated_is_set_by_the_loop_watchers_alarm_and_not_by_counting_names(run_dir):
+    """§9.2: `repeated` is "`LoopWatcher` fired on this call", and the watcher is the
+    only thing allowed to say so. A second definition here would be a second threshold."""
+    alarms = [{"tick": 900, "name": distill_mod.LOOP_ALARM, "line": "LOOP"}]
+    m = meta(extra={"day": {"kills": 11, "spent_usd": 3.1, "watcher_alarms": alarms}})
+    day = [wake_row(0, 812), wake_row(1, 900)]
+    turns = [turn(1, [0, 1], wake=0), turn(2, [2, 3], wake=1)]
+    pairs = distill_mod.distill(run_dir(day=day, m=m, turns=turns))
+    assert [p["labels"]["repeated"] for p in pairs] == [False, False, True, True]
+
+
+def test_repeated_rows_are_capped_at_fifteen_percent_of_the_output():
+    """§9.3 rule 3. A day that looped for half of itself must not become half the set.
+
+    Built out of pairs directly rather than out of a day, because a day with twenty
+    identical calls in it would fail check (b) and never reach the selector at all —
+    which is true, and is a different rule than the one under test here.
+    """
+    def pair(repeated: bool, kind: str = "no_change") -> dict:
+        return {"labels": {"kernel_ok": True, "kind": kind, "repeated": repeated,
+                           "after_restart": False}}
+
+    pairs = [pair(False) for _ in range(20)] + [pair(True) for _ in range(20)]
+    chosen = distill_mod.select(pairs)
+
+    kept = [p for p in chosen["pairs"] if p["labels"]["repeated"]]
+    assert chosen["stats"]["repeated_available"] == 20
+    assert len(kept) == chosen["stats"]["repeated_kept"]
+    assert len(kept) / len(chosen["pairs"]) <= distill_mod.MAX_REPEATED_FRACTION
+    assert kept, "capped, not excluded — §9.3 wants them as negatives"
+
+
+def test_after_restart_rows_are_kept_and_counted(run_dir):
+    """§9.3 rule 4: recovery after a restart is worth learning, and the tag survives."""
+    m = meta(extra={"segments": [{"seg": 0, "tool_calls": 2}, {"seg": 1}]})
+    chosen = distill_mod.select(distill_mod.distill(run_dir(m=m)))
+    assert chosen["stats"]["after_restart"] == 2
+    assert any(p["labels"]["after_restart"] for p in chosen["pairs"])
+
+
+# --- the file it writes ----------------------------------------------------------------
+
+def test_main_writes_pairs_jsonl_next_to_the_day_it_came_from(run_dir, capsys):
+    path = run_dir()
+    assert distill_mod.main([str(path)]) == 0
+    written = [json.loads(t) for t in
+               (path / "pairs.jsonl").read_text().splitlines() if t.strip()]
+    assert len(written) == 4
+    assert written[0]["schema"] == "pairs/1"
+    assert "kernel_ok=True" in capsys.readouterr().out

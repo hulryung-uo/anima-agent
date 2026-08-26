@@ -131,6 +131,13 @@ class ResumeState:
     #: restored on purpose — whether a bandage is running is a question the next
     #: observation answers, and a restored latch would be a belief instead.
     reflex_totals: dict[str, dict[str, int]] = field(default_factory=dict)
+    #: Which reflex has the body at this instant, or `None`. NOT restored — the next
+    #: observation decides that (see `reflex_totals` above) — and written for one
+    #: reader only: §8.1's `kill_when`, whose fourth clause is `reflex_holder is None`
+    #: and whose thread is outside the process entirely. `day.jsonl` carries the same
+    #: fact but only at a wake, and B1 measured days with two of those in them; a
+    #: predicate that could only be evaluated twice a day is not a predicate.
+    reflex_holding: str | None = None
 
     # --- what the senses keep (§3.4) ----------------------------------------------
     #: C8: written down as a QUESTION, not as a restored value.
@@ -298,6 +305,7 @@ def snapshot(controller: Any, *, reason: str = "tick", seg: int = 0,
         deaths=_deaths(board),
         reflex_totals={name: dict(total) for name, total
                        in (getattr(loop, "reflex_totals", None) or {}).items()},
+        reflex_holding=_holding(loop),
         held_at_kill=_held(sensed),
         attacked=sorted(int(s) for s in (getattr(sensed, "attacked", None) or ())),
         claimed=sorted(int(s) for s in
@@ -319,6 +327,15 @@ def snapshot(controller: Any, *, reason: str = "tick", seg: int = 0,
         activity=_activity(loop),
         **{**{"player_serial": _player_serial(loop)}, **_scene_keys(scene)},
     )
+
+
+def _holding(loop: Any) -> str | None:
+    """`BodyLoop.reflex_holder`'s name, for §8.1's fourth clause. Never raises."""
+    holder = getattr(loop, "reflex_holder", None)
+    if holder is None:
+        return None
+    name = getattr(holder, "name", None)
+    return str(name or holder)
 
 
 def _player_serial(loop: Any) -> int | None:
