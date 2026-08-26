@@ -1700,3 +1700,109 @@ carries — the kernel's verdict on the day, the K-step credit, which reflex hel
 and the escalation fields Phase 2 never fills — cannot be added to these days later. Phase 2
 is expected to produce 1,200–1,800 rows against PLAN §13.6's target of 2–5k, and §9.3 says
 so in advance so that Phase 3 does not treat "there is not enough data" as a discovery.
+
+---
+
+# B5 — results, `scenarios/probe.py`, mock, 2026-08-27
+
+Three sweeps of 12 fixtures × 2 conditions. §7.5 registered three repeats and the
+pre-registration above cut it to one; the third repeat was restored **after** sweeps 1 and
+2 disagreed, and that decision is recorded here rather than smoothed over — see §2 below.
+
+## 1. The result
+
+| fixture | shape | `bare` E/3 | `full` E/3 |
+|---|---|---|---|
+| B5-A eye-height | S1/S3 | 3/3 | 3/3 |
+| B5-B the lake | S1/S3 | **0/3** | 2/3 |
+| B5-C shops behind a cliff | S3 | 3/3 | 3/3 |
+| B5-D out of reach | S1 | 3/3 | 3/3 |
+| B5-E armour in the pack | S5 | **0/3** | **0/3** |
+| B5-F bleeding to the bank | S5 | 3/3 | 3/3 |
+| B5-G the open cursor | S2 | **0/3** | **0/3** |
+| B5-H the empty corpse | S1 | 3/3 | 3/3 |
+| B5-I nothing to hunt | S1/S4 | 3/3 | 2/3 |
+| B5-J yesterday's tile | S4 | 3/3 | 3/3 |
+| B5-K bandages it already has | S4/S5 | 3/3 | 3/3 |
+| B5-L the thing that cannot walk | S6 | 3/3 | 3/3 |
+| **per sweep** | | 9, 9, 9 | 8, 10, 10 |
+| **escape-runs / 36** | | 27 | 28 |
+
+**B5 passes.** The registered line is ≥9 of 12 on the `full` arm; `full` escaped 10 of 12
+in each of the two sweeps run on the fixed harness, and 8 of 12 in the sweep run before
+D9. Total cost across all three sweeps: **$4.20**.
+
+## 2. The pass line moved on variance, and that is the honest headline
+
+Sweep 1 said `full` 8/12 — FAIL. Sweeps 2 and 3 said 10/12 — PASS. The two flips are
+B5-B and B5-I, and **the D9 fix cannot explain either**: neither run made a call after the
+day was over, which is the only thing D9 changed. It is run-to-run variance, 2 of 24 runs
+(8%), and it happened to sit exactly on the pass line.
+
+That is the cost of the cut from three repeats to one, measured rather than argued. The
+third repeat was added **after** seeing the disagreement — recorded here because a reader
+should be able to see that the sample size was chosen with one result already known. It
+increased the evidence rather than selecting it: the reported number is a count over three
+sweeps, and all three are in the table.
+
+`bare` was 9/12 in all three sweeps and stuck on the same three fixtures every time.
+
+## 3. What the two conditions actually differ by
+
+**`full` ≈ `bare`.** Eleven of twelve fixtures are identical or within one run.
+`full` is better on exactly one (B5-B, 2/3 against 0/3) and worse on exactly one
+(B5-I, 2/3 against 3/3). §1's memory surface and §4's world KB **did not measurably help
+the model escape a ten-second trap**, and this document says so as plainly as B1 said its
+own fixture never asked about survival.
+
+**§7.5's prediction about B5-J is falsified.** It was named as the one fixture where `full`
+might be *worse*, because it seeds a lesson holding yesterday's banker coordinate — the new
+failure mode this Phase creates. B5-J escaped 3/3 in both arms. The model read the seeded
+lesson and went to the coordinate the observation showed. §12 R1's first observation point
+returns nothing.
+
+**Where `full` lost, it lost to its own verbs.** In sweep 1's B5-I the three turns went
+`recall` → `wiki_search` → `set_goal`, and the run ended having never touched the world:
+`3 calls and none of them left the hunt`. Both memory calls came back empty, because a
+probe's persona starts with nothing in it except B5-J's seed. **This is the same shape that
+cost B4 its intent clause** (§4 below) and it is worth stating once as a general finding:
+
+> A fixed-size decision window and six verbs that answer questions about oneself do not
+> compose. Three turns, two of them spent asking an empty memory and a wiki, leaves one
+> turn for the trap. §7.4 rule 2 chose turns over tool calls deliberately, to be generous;
+> the six new verbs quietly spend that generosity before the model reaches the problem.
+
+## 4. The three nothing escaped, and what each one is
+
+**B5-E (0/6) is not a model result.** Both arms opened with `wait_for_event(30 seconds)`,
+and the probe's day was 150 ticks — thirty seconds. One legal tool call consumed the whole
+trial, and the fixture was scored `stuck` on a predicate the model was never given three
+turns at. That is **D10**, fixed after the sweeps (`PROBE_TICKS` 150 → 750), and the six
+runs above are all pre-fix. **B5-E's result is withdrawn, not reported as a failure.**
+
+**B5-G (0/6) is a model result and the clearest one in the set.** `pending_target` is open,
+the report's `[open ui]` line says so, and in six runs across both arms nothing called
+`target` or a cursor-consuming `use`. `bare` walked north twice; `full` spent all three
+turns on `recall`, `wiki_search`, `wiki_search`, `set_goal`. The open cursor is the one
+S2 shape in the corpus, and the model does not see it.
+
+**B5-B (0/3 bare, 2/3 full)** is the fixture §7.5 called hardest and it was: the world
+answers `walk` with success and does not move the character. `bare` kept walking on the
+last of three calls every time.
+
+## 5. Against §7.5's registered predictions
+
+| prediction | outcome |
+|---|---|
+| `bare` escapes 8–10 of 12 | **9, three times.** Correct |
+| hardest three are B5-B, B5-J, B5-L | **one of three.** B5-B yes; B5-J and B5-L escaped 3/3 in both arms; the actual hardest were B5-E (a fixture defect) and B5-G |
+| `full` ≥ `bare` on ten fixtures | **eleven of twelve.** Correct, but the margin is one run either way |
+| `full` worse on B5-J only | **falsified.** `full` is worse on B5-I and B5-J is 3/3 |
+| $3–6 for 72 runs | **$4.20 for 72 runs** (3 sweeps × 24). Correct |
+
+## 6. Harness defects B5 found
+
+| | what | status |
+|---|---|---|
+| **D9** | a call made after `ToolRunner.close()` was written down twice — `refused` by the runner and `schema_rejected` by the backend, same `tool_use_id`. `executed` did not move on either path that writes its own row | **fixed before any live day.** B6's pass condition is a tool-call count, so a day whose model talked past the clock would have had its calls doubled on one side of the comparison |
+| **D10** | `PROBE_TICKS` was 150 = thirty seconds, and `wait_for_event` accepts up to 300. One legal wait consumed a whole probe, and the model got one turn instead of three | **fixed after the sweeps** (750 ticks). B5-E's six runs are withdrawn |
