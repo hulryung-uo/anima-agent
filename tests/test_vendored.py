@@ -80,12 +80,47 @@ def test_the_manifest_lists_every_file_and_every_patch(manifest):
         # warrior staging asks whether the ground under a shop leg is ground.
         "uomap.py"])
     # 12 is Phase 2's (PHASE2-IMPL §4.4) and it lands in `anima_agent/kb/`, not
-    # here — `kb_files` below, and tests/test_kb_index.py for what it changed.
-    assert [p["id"] for p in manifest["patches"]] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-                                                      11, 12]
+    # here — `kb_files` below, and tests/test_kb_index.py for what it changed. 13 is
+    # Phase 3's (PHASE3-IMPL §4.3) and lands in a third package, `anima_agent/foundry/`.
     assert manifest["kb_files"] == ["_textindex.py", "circuit_breaker.py", "wiki.py"]
+    # PHASE3-IMPL §4.3's third destination, and the reason it is a third key rather than
+    # more entries in `files`: `files` means `anima_agent/anima2/` to the assertion above.
+    assert manifest["foundry_source"] == "anima_agent/foundry"
+    assert manifest["foundry_files"] == ["eval.py", "fitness.py", "trajectory.py",
+                                         "uoconst.py"]
+    assert "__init__.py" in manifest["foundry_hand_written"], (
+        "anima2's foundry __init__ describes anima2's own module map, not ours")
     assert "__init__.py" in manifest["hand_written"], (
         "anima2's own __init__ imports agent/cognition — it must never be copied")
+
+
+def test_the_manifest_and_the_patch_registry_agree_in_BOTH_directions(manifest):
+    """The patch list is derived from `sync_anima2.py::PATCHES`, not retyped here.
+
+    It used to be the literal `[1, 2, ..., 12]`, and every task that added a patch had to
+    edit this line — which meant this test was measuring whether somebody remembered to
+    edit it, not whether the manifest matched the script. Both directions are asserted,
+    because the two failures are different: a patch in the registry and missing from the
+    manifest means `VENDORED.json` is stale, and a patch in the manifest with nothing in
+    the registry means a patch was deleted from the script without re-syncing.
+
+    Reading the script needs no anima2 checkout — `PATCHES` is a literal in
+    `sync_anima2.py` and importing it touches no sibling repo — so this holds in the
+    same fresh-clone state the assertions above are written for.
+    """
+    sys.path.insert(0, str(REPO / "scripts"))
+    import sync_anima2
+
+    registry = {p.id: p for p in sync_anima2.PATCHES}
+    recorded = {p["id"]: p for p in manifest["patches"]}
+    assert sorted(recorded) == sorted(registry), (
+        "VENDORED.json and sync_anima2.py::PATCHES disagree about which patches exist")
+    assert sorted(registry) == list(range(1, len(registry) + 1)), (
+        "patch ids are a dense sequence from 1 — a gap means one was deleted rather "
+        "than superseded, and the manifest would no longer say what happened to it")
+    for pid, patch in registry.items():
+        assert recorded[pid]["files"] == patch.files
+        assert recorded[pid]["summary"] == patch.summary
 
 
 def test_the_vendored_init_imports_nothing():

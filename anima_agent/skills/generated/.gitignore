@@ -1,0 +1,9 @@
+# PHASE3-IMPL §4.4. A skill that has passed the ladder waits HERE, uncommitted, until a
+# person types `python scripts/skill_promote.py --promote <name>`. That is PLAN §11
+# item 6's "제안: Phase 3에선 리뷰 후", and an artefact that arrived in the tree by
+# itself would make the review a formality performed on something already shipped.
+#
+# So: this directory is ignored, and only this file is tracked — the rule has to be in
+# the repository even though nothing it governs is.
+*
+!.gitignore
