@@ -12,6 +12,11 @@ that the bridge has always sent and this contract never parsed, the static-map
 reader the warrior staging needs, the starter-gold provenance rule, and the three
 `MockBody` fields `CombatMockBody` builds a fight on top of.
 
+Patch 12 is Phase 2's (PHASE2-IMPL §4.4) and it lands in a SECOND destination
+package, `anima_agent/kb/`: the local keyword index (`wiki.py` + `_textindex.py` +
+`circuit_breaker.py`) that `wiki_search`/`wiki_read` read the world-KB pages with.
+It is the reason `MODULES` is no longer the whole story — see `KB_MODULES`.
+
 The point of a *script* rather than a one-time copy is `--check`: the vendored tree
 is derived, so drift between it and the upstream source is a defect a test can catch
 rather than something a reader has to notice. Run it two ways:
@@ -41,6 +46,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEST_PKG = REPO_ROOT / "anima_agent" / "anima2"
+#: Patch 12's destination (PHASE2-IMPL §4.4). A second package, not a subdirectory of
+#: the first, because what lands here is not part of the body contract: it is the
+#: read-only text index the world KB is searched with, and `anima_agent/kb/pages/` —
+#: which `scripts/extract_world_kb.py` writes and this script never touches — sits
+#: next to it.
+DEST_KB = REPO_ROOT / "anima_agent" / "kb"
 DEST_TESTS = REPO_ROOT / "tests"
 VENDORED_JSON = DEST_PKG / "VENDORED.json"
 
@@ -62,6 +73,17 @@ MODULES = [
     # all (PHASE1-IMPL §1.1, §8.1). The module imports nothing from `skills`, so it
     # comes across whole; only its data root is patched.
     "uomap.py",
+]
+
+#: PATCH 12 (PHASE2-IMPL §4.4). The three modules that become `anima_agent/kb/`.
+#: `_textindex.py` and `circuit_breaker.py` come across untouched — the first is the
+#: scoring `recall` and `wiki_search` share (one place where a ranking is decided,
+#: §4.3), the second is a dependency-free utility Phase 2's reflection wants. Only
+#: `wiki.py` is patched, and only to remove things: see `patch_kb_wiki`.
+KB_MODULES = [
+    "wiki.py",
+    "_textindex.py",
+    "circuit_breaker.py",
 ]
 
 #: anima2 tests that come along, because the schema-31 lock is these tests rather
@@ -128,6 +150,10 @@ PATCHES = [
           ["live_common.py"]),
     Patch(11, "mock_body.MockBody exposes war/recent_damage/pending_target",
           ["mock_body.py"]),
+    Patch(12, "wiki.py + _textindex.py + circuit_breaker.py vendored to anima_agent/kb/; "
+              "wiki root is anima_agent/kb/pages (ANIMA_KB_ROOT), the git-writing "
+              "file_report half is removed, _EXCLUDED_TOP_DIRS kept",
+          ["kb/wiki.py", "kb/_textindex.py", "kb/circuit_breaker.py"]),
 ]
 
 
@@ -823,6 +849,210 @@ def patch_mock_body(text: str) -> str:
     )
 
 
+# --- patch 12 ------------------------------------------------------------------
+
+
+def patch_kb_wiki(text: str) -> str:
+    """`anima2/wiki.py` -> `anima_agent/kb/wiki.py`: same index, no write half.
+
+    PHASE2-IMPL §4.4 asks for three edits and every one of them is a DELETION or a
+    default change; nothing is added, because the value of this module is that its
+    ranking is the one anima2 measured against 2,412 real pages and the one `recall`
+    will share (§4.3).
+
+    (a) The root becomes `anima_agent/kb/pages`, overridable with `ANIMA_KB_ROOT`.
+        Upstream's `parents[2] / "uowiki" / "src" / "content" / "docs"` would resolve
+        to a sibling checkout whose git state a day loop must not depend on.
+    (b) `file_report` and everything only it uses — `repo_root`, `_default_repo_root`,
+        `_claim_fingerprint`, the `CircuitBreaker` dedup gate, and the `datetime`/
+        `hashlib`/`subprocess` imports — are removed. §4.3 reason 2: a tool that
+        `git commit`s is not a permission a character being played gets, and
+        vendoring it unused would leave a `git` subprocess one typo away from a live
+        day. `_resolve_page` STAYS: it is a pure read (`root/<slug>.md`), it is what
+        `wiki_read` resolves a slug with, and rewriting it one layer up would be the
+        same three lines with none of the history. The assertion at the end of this
+        function is what makes "no git path survived" checkable rather than believed.
+    (c) `_EXCLUDED_TOP_DIRS` stays exactly as upstream has it. Our tree has no `ko/`
+        or `ja/` today; the day this root is pointed at `../uowiki` it does, and
+        §4.3 reason 3 is that the MCP server's search — which lacks this — can rank
+        a Korean page first for an English query.
+    """
+    where = "kb/wiki.py"
+
+    # (a) The module docstring's read/write-roots note goes with the write half.
+    text = sub(
+        text,
+        '''- **Read root and write root are two independent knobs (PHASE4.md item 1).**
+  `search()`/`excerpt()` read from `self.root` (`root=`/`ANIMA2_WIKI_ROOT`, the
+  *docs* tree). `file_report()`'s git operations — new in this item, closing
+  DESIGN.md §6 item 1's write half — run against a separate `repo_root`
+  (`repo_root=`/`ANIMA2_WIKI_REPO_ROOT`, falling back to `self.root.parents[2]`,
+  the repo root implied by the standard `<repo>/src/content/docs` layout,
+  guarded against a short/relative `self.root`). Neither implies the other —
+  a test or a live script can point reads and writes at two independently
+  chosen fixture trees.''',
+        '''- **VENDORED PATCH 12 (PHASE2-IMPL §4.4): read-only, and the root is ours.**
+  The tree this indexes is `anima_agent/kb/pages/` — twelve generated pages
+  extracted from `../servuo` by `scripts/extract_world_kb.py`, not a sibling
+  checkout — and the write half (`file_report`, which `git commit`s a discrepancy
+  report) is removed rather than merely left uncalled. A day loop must not depend
+  on another repo's git state, and a character being played does not get a tool
+  that commits.''',
+        where=where,
+        patch=12,
+    )
+
+    text = sub(
+        text,
+        "import datetime as dt\nimport hashlib\nimport os\nimport re\nimport subprocess\n"
+        "import threading",
+        "import os\nimport re\nimport threading",
+        where=where,
+        patch=12,
+    )
+
+    text = sub(text, "from .circuit_breaker import CircuitBreaker\n", "",
+               where=where, patch=12)
+
+    text = sub(
+        text,
+        '''#: Default root resolves `../uowiki/src/content/docs` relative to this repo
+#: (`anima2/anima2/wiki.py` → `anima2/` (repo root) → its sibling `uowiki/`);
+#: override with the `ANIMA2_WIKI_ROOT` env var or the `root=` constructor arg
+#: (tests point this at a small fixture tree under `tests/fixtures/wiki`).
+_DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "uowiki" / "src" / "content" / "docs"''',
+        '''#: VENDORED PATCH 12: the world-KB pages that live beside this module. Twelve files,
+#: so the index build is milliseconds and may happen on any thread; override with
+#: `ANIMA_KB_ROOT` or the `root=` constructor arg (tests point it at a fixture tree,
+#: and pointing it at `../uowiki/src/content/docs` is what `_EXCLUDED_TOP_DIRS` is
+#: still here for).
+_DEFAULT_ROOT = Path(__file__).resolve().parent / "pages"''',
+        where=where,
+        patch=12,
+    )
+
+    text = sub(
+        text,
+        '''#: `file_report`'s duplicate-filing cooldown default — PHASE4.md item 1's own
+#: "(e.g. 24h wall-clock)" figure. Tests override via `report_cooldown_s=`.
+_REPORT_COOLDOWN_S = 86400.0
+
+''',
+        "",
+        where=where,
+        patch=12,
+    )
+
+    text = sub(
+        text,
+        '''def _default_repo_root(root: Path) -> Path:
+    """`root.parents[2]` — the wiki repo root implied by the standard
+    `<repo>/src/content/docs` layout `root` normally points at — guarded
+    against a short/relative `root` (e.g. a two-level-deep `tmp_path`
+    fixture) that doesn't have 3 parents: degrades to `root` itself rather
+    than raising `IndexError`. `ANIMA2_WIKI_REPO_ROOT`/`repo_root=` exist
+    precisely so a test or script can sidestep this default outright when
+    the fixture layout doesn't match the real depth."""
+    resolved = root.expanduser().resolve()
+    parents = resolved.parents
+    return parents[2] if len(parents) > 2 else resolved
+
+
+''',
+        "",
+        where=where,
+        patch=12,
+    )
+
+    text = sub(
+        text,
+        '''def _claim_fingerprint(claim: str) -> str:
+    """A stable hash of the normalized claim text — half of `_report_breaker`'s
+    `(page, claim_fingerprint)` key, so two different phrasings of the exact
+    same underlying claim aren't required to match verbatim... within reason:
+    this only normalizes case/whitespace (not a paraphrase detector), matching
+    the deliberately narrow "only exact repeats are suppressed" design note in
+    PHASE4.md item 1."""
+    normalized = " ".join(claim.lower().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+''',
+        "",
+        where=where,
+        patch=12,
+    )
+
+    # (b) The constructor loses every knob the write half needed.
+    text = sub(
+        text,
+        '''    def __init__(
+        self,
+        root: str | Path | None = None,
+        *,
+        repo_root: str | Path | None = None,
+        report_cooldown_s: float = _REPORT_COOLDOWN_S,
+    ) -> None:
+        if root is None:
+            root = os.environ.get("ANIMA2_WIKI_ROOT") or _DEFAULT_ROOT
+        self.root = Path(root).expanduser()
+        if repo_root is None:
+            repo_root = os.environ.get("ANIMA2_WIKI_REPO_ROOT")
+        #: `file_report()`'s git-operations root — independent of `self.root`
+        #: (the *read* docs tree). See module docstring "Read root and write
+        #: root are two independent knobs."
+        self.repo_root = Path(repo_root).expanduser() if repo_root else _default_repo_root(self.root)
+        self._lock = threading.Lock()''',
+        '''    def __init__(self, root: str | Path | None = None) -> None:
+        # VENDORED PATCH 12: `ANIMA_KB_ROOT`, not `ANIMA2_WIKI_ROOT` — this index is
+        # over our own generated pages, and a stray anima2 env var pointing it at a
+        # 2,412-page checkout would change what every run retrieves.
+        if root is None:
+            root = os.environ.get("ANIMA_KB_ROOT") or _DEFAULT_ROOT
+        self.root = Path(root).expanduser()
+        self._lock = threading.Lock()''',
+        where=where,
+        patch=12,
+    )
+
+    text = sub(
+        text,
+        '''        self.files_read = 0
+        #: Filing circuit breaker, keyed on `(page, claim_fingerprint)` — see
+        #: `file_report`. `max_failures=1`: this breaker isn't a reliability
+        #: retry-backoff (the usual `CircuitBreaker` use, PHASE4.md item 1's own
+        #: `circuit_breaker.py` docstring example); it's a dedup/cooldown gate —
+        #: a *single* successful filing (via `trip()`, not the failure-counting
+        #: path) immediately opens it for `report_cooldown_s`, suppressing any
+        #: repeat of that exact `(page, claim)` until the cooldown lapses.
+        self._report_breaker = CircuitBreaker(max_failures=1, cooldown_s=report_cooldown_s)''',
+        "        self.files_read = 0",
+        where=where,
+        patch=12,
+    )
+
+    # (b) The write half itself. `_resolve_page` survives it — see this function's
+    # docstring — so the cut runs from the section banner to that method.
+    start = "    # -- write half: filing a discrepancy report (PHASE4.md item 1) ---------"
+    end = "    def _resolve_page(self, page: str) -> Path | None:"
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise PatchError("patch 12 on kb/wiki.py: the write half is not where it was")
+    text = text[: text.index(start)] + text[text.index(end):]
+
+    # Names, not prose. `_unique_path`'s docstring still cites
+    # `mcp_server.py::file_report` as the algorithm it ports, and that citation is
+    # true — patch 7 keeps prose saying "anima2" for the same reason. What must not
+    # survive is anything CALLABLE.
+    leftover = [name for name in ("def file_report", "subprocess", "repo_root",
+                                  "hashlib.", "CircuitBreaker") if name in text]
+    if leftover:
+        raise PatchError(
+            "patch 12 on kb/wiki.py: the write half left "
+            f"{', '.join(leftover)} behind — the point of this patch is that no git "
+            "path survives it")
+    return text
+
+
 # --- patch 7 + the AST filter --------------------------------------------------
 
 _ABS_IMPORT = re.compile(r"^(\s*)(from|import) anima2(\.|\b)", re.MULTILINE)
@@ -982,6 +1212,15 @@ def build(source_root: Path) -> dict[Path, str]:
             name=name, patches=", ".join(str(i) for i in applied) if applied else "none")
         out[DEST_PKG / name] = banner + text
 
+    # PATCH 12 (PHASE2-IMPL §4.4). A second destination package. Only `wiki.py` is
+    # patched; the other two come across untouched, which is why they are worth
+    # vendoring by script at all — `--check` is the thing that notices a hand edit.
+    for name in KB_MODULES:
+        text = (pkg_src / name).read_text(encoding="utf-8")
+        if name == "wiki.py":
+            text = patch_kb_wiki(text)
+        out[DEST_KB / name] = BANNER.format(name=name, patches="12") + text
+
     for rel, dest in TEST_FILES.items():
         text = patch_test_imports((source_root / rel).read_text(encoding="utf-8"))
         out[DEST_TESTS / dest] = BANNER.format(name=rel, patches="7") + text
@@ -1000,6 +1239,13 @@ def manifest(sha: str) -> str:
         "source": "anima2/anima2",
         "generator": "scripts/sync_anima2.py",
         "files": sorted(MODULES),
+        # PATCH 12's second destination. A separate key rather than more entries in
+        # `files`, because `files` means "anima_agent/anima2/" everywhere it is read
+        # (tests/test_vendored.py asserts its exact contents) and one list holding two
+        # destinations would need every reader to know which is which.
+        "kb_source": "anima_agent/kb",
+        "kb_files": sorted(KB_MODULES),
+        "kb_hand_written": ["__init__.py", "pages/ (scripts/extract_world_kb.py)"],
         "test_files": sorted([*TEST_FILES.values(), IPC_TEST_DEST]),
         "hand_written": ["__init__.py", "constants.py", "spots.py", "mock_ext.py"],
         "patches": [{"id": p.id, "summary": p.summary, "files": p.files} for p in PATCHES],

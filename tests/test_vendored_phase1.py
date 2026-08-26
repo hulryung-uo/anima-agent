@@ -64,7 +64,9 @@ def _assign(source: str, name: str):
 
 def test_the_manifest_records_the_four_new_patches(manifest):
     ids = {p["id"]: p for p in manifest["patches"]}
-    assert set(ids) == {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+    # Phase 2 added 12 (PHASE2-IMPL §4.4, `anima_agent/kb/`). This test owns
+    # 8-11, so it asserts those are still here, not that nothing came after.
+    assert set(ids) >= {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
     assert ids[8]["files"] == ["contract.py"]
     assert ids[9]["files"] == ["uomap.py"]
     assert ids[10]["files"] == ["live_common.py"]

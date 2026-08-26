@@ -79,7 +79,11 @@ def test_the_manifest_lists_every_file_and_every_patch(manifest):
         # Phase 1's addition (PHASE1-IMPL §1.1 patch 9): the static-map reader the
         # warrior staging asks whether the ground under a shop leg is ground.
         "uomap.py"])
-    assert [p["id"] for p in manifest["patches"]] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    # 12 is Phase 2's (PHASE2-IMPL §4.4) and it lands in `anima_agent/kb/`, not
+    # here — `kb_files` below, and tests/test_kb_index.py for what it changed.
+    assert [p["id"] for p in manifest["patches"]] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                                                      11, 12]
+    assert manifest["kb_files"] == ["_textindex.py", "circuit_breaker.py", "wiki.py"]
     assert "__init__.py" in manifest["hand_written"], (
         "anima2's own __init__ imports agent/cognition — it must never be copied")
 

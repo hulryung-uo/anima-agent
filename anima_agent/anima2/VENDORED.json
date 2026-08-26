@@ -1,5 +1,5 @@
 {
-  "anima2_sha": "46b4b8f12130e8dac026905e4c9c52eed80471f5",
+  "anima2_sha": "e0d9d249fb58fc67457a8a05d04a5684b8510c5e",
   "source": "anima2/anima2",
   "generator": "scripts/sync_anima2.py",
   "files": [
@@ -13,6 +13,16 @@
     "mock_body.py",
     "obsview.py",
     "uomap.py"
+  ],
+  "kb_source": "anima_agent/kb",
+  "kb_files": [
+    "_textindex.py",
+    "circuit_breaker.py",
+    "wiki.py"
+  ],
+  "kb_hand_written": [
+    "__init__.py",
+    "pages/ (scripts/extract_world_kb.py)"
   ],
   "test_files": [
     "fake_agent.py",
@@ -102,6 +112,15 @@
       "summary": "mock_body.MockBody exposes war/recent_damage/pending_target",
       "files": [
         "mock_body.py"
+      ]
+    },
+    {
+      "id": 12,
+      "summary": "wiki.py + _textindex.py + circuit_breaker.py vendored to anima_agent/kb/; wiki root is anima_agent/kb/pages (ANIMA_KB_ROOT), the git-writing file_report half is removed, _EXCLUDED_TOP_DIRS kept",
+      "files": [
+        "kb/wiki.py",
+        "kb/_textindex.py",
+        "kb/circuit_breaker.py"
       ]
     }
   ]
