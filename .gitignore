@@ -10,4 +10,6 @@ runs/
 # day is recorded in that day's `meta.json.memory` (files, bytes, lessons, sha256) and
 # the lessons themselves are quoted into `docs/RUNS.md` by `scripts/memory_audit.py`,
 # which is where evidence belongs — a directory that the next run empties is not.
-memory/
+# Anchored: without the leading slash this also swallowed `anima_agent/memory/`, the
+# package. P3-A had to `git add -f` its own source file to commit it.
+/memory/
