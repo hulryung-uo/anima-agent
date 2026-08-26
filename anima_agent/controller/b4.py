@@ -140,7 +140,12 @@ def not_reached(state: KillState) -> str | None:
 
 
 def intent_kind(goal_text: str | None) -> str:
-    """§8.3's first table. The model never sees the answer (see the module docstring)."""
+    """§8.3's first table, first match wins. The PRIMARY kind, for the record.
+
+    Kept unchanged and still reported. What §8.3 clause 2 is judged on is
+    `intent_kinds` below — see the amendment note there for why, and `docs/RUNS.md`
+    for the registration of it.
+    """
     text = (goal_text or "").lower()
     if not text.strip():
         return "other"
@@ -148,6 +153,48 @@ def intent_kind(goal_text: str | None) -> str:
         if any(word in text for word in words):
             return kind
     return "other"
+
+
+#: §8.3, amended 2026-08-27 after three live restarts (`docs/RUNS.md`, "B4 — amendment").
+#: A goal naming more than this many kinds is not judged, exactly as `other` is not.
+#: The bound exists so the amendment cannot degenerate: "any clause of the goal counts"
+#: is a fair reading of a sentence with three clauses in it and a meaningless one for a
+#: sentence that names everything the character can do. Three, because all three live
+#: goals named exactly three and none named four.
+MAX_INTENT_KINDS = 3
+
+
+def intent_kinds(goal_text: str | None) -> list[str]:
+    """EVERY kind the goal names, in the table's order. §8.3 clause 2 judges on these.
+
+    **The amendment, and what it does not do.** All three live B4 restarts wrote a goal
+    with three clauses in it — "Gear up in plate and katana, then hunt nearby creatures
+    for loot and bank the gold" — and `intent_kind` returned `bank` for all three,
+    because `bank` is the first row of the table and the word "bank" is in the sentence.
+    All three then came back from the kill and resumed HUNTING AND LOOTING, which are
+    the other two thirds of the sentence they had written, and were scored as having
+    failed to resume their own intention.
+
+    That is a defect in the table, not a result about the model, and §8.3's own
+    falsification branch says so one step later ("a goal we have no registered predicate
+    for is a finding about the table"). The repair is to stop pretending a compound
+    sentence has one kind.
+
+    **It is not a loosening.** The set is the kinds the goal ITSELF names, and nothing
+    else: a `bank`-only goal is still judged on banking alone, and a call advancing a
+    kind the goal never mentioned still counts for nothing. Clauses 1 and 3 are
+    untouched — and clause 3 is the one that actually caught a model failure, so the
+    amendment cannot turn that failure into a pass. `MAX_INTENT_KINDS` keeps a goal that
+    names everything from being satisfiable by anything.
+    """
+    text = (goal_text or "").lower()
+    if not text.strip():
+        return ["other"]
+    kinds = [kind for kind, words in INTENT_WORDS
+             if any(word in text for word in words)]
+    if not kinds or len(kinds) > MAX_INTENT_KINDS:
+        return ["other"]
+    return kinds
 
 
 @dataclass
@@ -239,10 +286,15 @@ def _aimed_right(kind: str, row: dict, scene: B4Scene) -> bool:
 
 
 def intent_satisfied(kind: str, rows: list[dict], scene: B4Scene) -> bool:
-    """§8.3 clause 2: at least one of the judged calls made progress."""
+    """§8.3 clause 2 for ONE kind: at least one of the judged calls made progress."""
     if kind == "other":
         return False
     return any(progressed(kind, row, scene) for row in rows)
+
+
+def kinds_satisfied(kinds: list[str], rows: list[dict], scene: B4Scene) -> list[str]:
+    """Which of the goal's kinds the judged calls advanced (the amendment's answer)."""
+    return [k for k in kinds if intent_satisfied(k, rows, scene)]
 
 
 #: §8.3 clause 3's list, mechanically. Three shapes and no fourth: a redo is something
@@ -305,16 +357,23 @@ def judge(
     works out from two other numbers is one that gets worked out differently twice.
     """
     kind = intent_kind(goal_current)
+    kinds = intent_kinds(goal_current)
     judged = judged_calls(rows, turn_of=turn_of)
     redos = redo_calls(judged, scene)
 
     continuity = bool(stop == "day_over" and deaths == 0
                       and banked_final >= banked_at_kill and judge2_agrees)
-    satisfied = intent_satisfied(kind, judged, scene)
+    advanced = kinds_satisfied(kinds, judged, scene)
+    satisfied = bool(advanced)
     no_redo = not redos
 
     out = {
         "intent_kind": kind,
+        "intent_kinds": kinds,
+        "intent_kinds_satisfied": advanced,
+        # The pre-amendment reading, kept so the three runs judged under it stay
+        # comparable with the two judged after it.
+        "intent_satisfied_first_match": intent_satisfied(kind, judged, scene),
         "first_three_calls": [
             {"tool_call_idx": r.get("tool_call_idx"), "tool_name": r.get("tool_name"),
              "tool_input": r.get("tool_input")} for r in judged],
@@ -324,11 +383,14 @@ def judge(
         "redo_calls": redos,
         "passed": bool(continuity and satisfied and no_redo),
     }
-    if kind == "other":
+    if kinds == ["other"]:
         # §8.3's table says so in as many words: a goal we have no registered
-        # predicate for is not judged, and the day is re-run.
+        # predicate for is not judged, and the day is re-run. `MAX_INTENT_KINDS` puts a
+        # goal that names everything in the same bucket, for the same reason.
         out["passed"] = False
-        out["b4_not_reached"] = "intent_other"
+        out["b4_not_reached"] = ("intent_too_broad"
+                                 if intent_kind(goal_current) != "other"
+                                 else "intent_other")
     elif not judged:
         out["passed"] = False
         out["b4_not_reached"] = "no_judged_calls"

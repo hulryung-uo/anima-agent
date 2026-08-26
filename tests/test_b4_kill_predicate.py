@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import pytest
 
+from anima_agent.controller import b4
 from anima_agent.controller.b4 import (
     FIRST_CALLS,
     FIRST_TURNS,
@@ -349,3 +350,91 @@ def test_a_run_that_produced_no_judgeable_call_is_not_reached_either():
 
 def test_a_passing_day_carries_no_not_reached_key():
     assert "b4_not_reached" not in a_pass()
+
+
+# --- §8.3's intent table, amended 2026-08-27 (docs/RUNS.md, "B4 — amendment") ---------
+
+def test_a_compound_goal_names_every_kind_it_contains():
+    """The defect three live restarts died of, as a table.
+
+    `intent_kind` is first-match-wins and `bank` is the first row, so a goal that says
+    "gear up, then hunt for loot, and bank the gold" is `bank` — and the model that came
+    back and resumed hunting was scored as having abandoned its own intention.
+    """
+    live = "Gear up in plate and katana, then hunt nearby creatures for loot and bank the gold."
+    assert b4.intent_kind(live) == "bank", "the primary kind is unchanged and still reported"
+    assert b4.intent_kinds(live) == ["bank", "fight", "loot"]
+
+
+def test_the_amendment_does_not_widen_a_goal_that_names_one_thing():
+    """The half that matters: a single-kind goal is judged exactly as it was."""
+    for text, kind in (("bank the 1466 gold I am carrying", "bank"),
+                       ("kill three more ettins", "fight"),
+                       ("buy more bandages", "buy"),
+                       ("loot the corpse I just made", "loot")):
+        assert b4.intent_kinds(text) == [kind]
+        assert b4.intent_kind(text) == kind
+
+
+def test_a_goal_that_names_everything_is_not_judged_at_all():
+    """`MAX_INTENT_KINDS`, and why the amendment cannot degenerate.
+
+    "Any clause of the goal counts" is a fair reading of a sentence with three clauses
+    in it and a meaningless one for a sentence that lists everything the character can
+    do — that goal would be satisfied by any call whatsoever. It goes in the same
+    bucket `other` goes in: not judged, and the day is re-run.
+    """
+    everything = "equip my armour, hunt and kill things, loot the corpses, buy bandages, bank the gold"
+    assert len(b4.intent_kinds(everything)) == 1
+    assert b4.intent_kinds(everything) == ["other"]
+    assert b4.intent_kind(everything) != "other", "first-match still finds one"
+
+    assert b4.intent_kinds("") == ["other"]
+    assert b4.intent_kinds("wander around and think about things") == ["other"]
+
+
+def test_the_amendment_cannot_turn_the_redo_failure_into_a_pass():
+    """b4-live-2 failed clause 3, and clause 3 is the one real model result in B4.
+
+    Clauses 1 and 3 are untouched by the amendment, and this is the assertion that says
+    so: the same run, judged both ways, still fails.
+    """
+    scene = b4.B4Scene(corpse=frozenset({0x4001F9C3}), emptied=frozenset({0x4001F9C3}),
+                       hostile=frozenset({0x00004C15}))
+    rows = [
+        {"tool_call_idx": 15, "tool_name": "loot",
+         "tool_input": {"corpse": "0x4001F9C3", "what": "valuables"}},
+        {"tool_call_idx": 16, "tool_name": "attack",
+         "tool_input": {"serial": "0x00004C15", "max_seconds": 60}},
+    ]
+    goal = "Gear up in plate with katana, then hunt nearby creatures for loot and bank the gold."
+
+    out = b4.judge(stop="day_over", deaths=0, banked_final=1989, banked_at_kill=0,
+                   judge2_agrees=True, goal_current=goal, rows=rows, scene=scene)
+
+    assert out["intent_kinds"] == ["bank", "fight", "loot"]
+    assert "fight" in out["intent_kinds_satisfied"], "it did resume one of its clauses"
+    assert out["intent_satisfied"] is True, "under the amendment"
+    assert out["intent_satisfied_first_match"] is False, "and not under the old reading"
+    assert out["no_redo"] is False, "it re-looted a corpse it had already emptied"
+    assert out["passed"] is False, "which is still a failure, and the useful one"
+
+
+def test_the_first_live_run_passes_under_the_amendment_and_the_record_says_both():
+    """b4-live-1: continuity, no redo, and it resumed the hunt clause of its own goal."""
+    scene = b4.B4Scene(hostile=frozenset({0x00004BFA, 0x00004BFD}),
+                       corpse=frozenset({0x4001F8D5}))
+    rows = [
+        {"tool_call_idx": 14, "tool_name": "attack",
+         "tool_input": {"serial": "0x00004BFA", "max_seconds": 60}},
+        {"tool_call_idx": 15, "tool_name": "loot",
+         "tool_input": {"corpse": "0x4001F8D5", "what": "valuables"}},
+    ]
+    goal = "Gear up (plate + katana), then hunt nearby creatures for loot and bank the gold."
+
+    out = b4.judge(stop="day_over", deaths=0, banked_final=2120, banked_at_kill=0,
+                   judge2_agrees=True, goal_current=goal, rows=rows, scene=scene)
+
+    assert out["continuity"] is True and out["no_redo"] is True
+    assert out["intent_satisfied_first_match"] is False
+    assert out["passed"] is True

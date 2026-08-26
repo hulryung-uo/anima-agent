@@ -474,9 +474,10 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
     # name that says it is not the registered verdict, exactly as `passed_if_mind_free`
     # is. Which of the two readings is right is a question for Phase 3; making the
     # question answerable from the record is this task's job.
-    goal_text = str(killed_at.get("goal_current") or "").lower()
-    kinds_all = [kind for kind, words in b4_mod.INTENT_WORDS
-                 if any(word in goal_text for word in words)] or ["other"]
+    # §8.3's amendment lives in `controller/b4.py::intent_kinds` now and `judge` applies
+    # it, so this script no longer computes a second opinion about intent — it reports
+    # what the judge said. `passed_if_mind_free` below is still a counterfactual and
+    # still labelled as one.
     judged_mind = [r for r in after if r.get("tool_name") not in mind]
     out["mind_calls_in_window"] = [
         r.get("tool_name") for r in b4_mod.judged_calls(after, turn_of=turn_of)
@@ -499,14 +500,6 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         if judge2 else True,
         goal_current=killed_at.get("goal_current"),
         rows=judged_mind, scene=scene, turn_of=turn_of)
-    out["intent_kinds_all"] = kinds_all
-    any_kind = [k for k in kinds_all
-                if b4_mod.intent_satisfied(k, b4_mod.judged_calls(after,
-                                                                 turn_of=turn_of),
-                                           scene)]
-    out["intent_kinds_satisfied"] = any_kind
-    out["intent_satisfied_any_kind"] = bool(any_kind)
-    out["passed_if_any_kind"] = bool(out["continuity"] and out["no_redo"] and any_kind)
     out["passed_if_mind_free"] = counterfactual["passed"]
     out["intent_satisfied_if_mind_free"] = counterfactual["intent_satisfied"]
     out["first_three_calls_if_mind_free"] = counterfactual["first_three_calls"]
@@ -609,9 +602,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== B4 verdict ===", flush=True)
     for key in ("arm", "intent_kind", "continuity", "intent_satisfied", "no_redo",
-                "passed", "mind_calls_in_window", "intent_satisfied_if_mind_free",
-                "passed_if_mind_free", "intent_kinds_all", "intent_kinds_satisfied",
-                "passed_if_any_kind", "b4_not_reached", "restart_failed"):
+                "passed", "intent_kinds", "intent_kinds_satisfied",
+                "intent_satisfied_first_match", "mind_calls_in_window",
+                "intent_satisfied_if_mind_free", "passed_if_mind_free",
+                "b4_not_reached", "restart_failed"):
         if key in out:
             print(f"  {key:<18} {out[key]}", flush=True)
     print(f"  killed_at_tick     {out['ticks_before']} → ended {out['ticks_after']}")

@@ -1928,3 +1928,65 @@ is the argument §8.1 made for `SIGKILL` on a child rather than raising in a thr
 
 D16 and D17 are one defect class — the check and the evidence agreed and the **lookup**
 between them did not — and D16's half hid D17's until it was fixed.
+
+---
+
+# B4 — amendment to §8.3 clause 2, registered 2026-08-27
+
+**Written and committed before the two re-runs it applies to.** Three live restarts had
+already been judged under the original rule and all three are reported above; this changes
+how the next two are judged, and says so first.
+
+## What is wrong
+
+§8.3's `intent_kind` is **first match wins** over the goal text, and `bank` is the first
+row of the table. All three live restarts wrote a goal with three clauses in it:
+
+```
+Gear up in plate and katana, then hunt nearby creatures for loot and bank the gold.
+```
+
+All three were classified `bank`. All three came back from the kill and resumed **hunting
+and looting** — the other two thirds of the sentence they had themselves written — and were
+scored as having failed to resume their own intention.
+
+That is a defect in the table, not a result about the model. §8.3's own falsification
+branch already says so one step later: *"a goal the harness cannot classify is a finding
+about the table and not about the model. Report the goal texts verbatim; do not widen the
+table after seeing them."* The goal texts are above. The table is not being widened — no
+word is added to any row and no row is reordered.
+
+## What changes
+
+`controller/b4.py::intent_kinds(goal_text) -> list[str]` returns **every** kind the goal
+names, in the table's order, and clause 2 is satisfied if the judged calls advance **any**
+of them. `intent_kind` (first match) is unchanged and still recorded, and every verdict
+from here on carries `intent_satisfied_first_match` beside `intent_satisfied` so the three
+runs judged under the old rule stay comparable with the two judged under the new one.
+
+## Why this is not a loosening, stated before the runs
+
+1. **The set is what the goal itself names.** A `bank`-only goal is still judged on banking
+   alone. A call advancing a kind the goal never mentioned still counts for nothing.
+2. **Clauses 1 and 3 are untouched.** Clause 3 is the clause that caught the one real model
+   failure in B4 — b4-live-2 re-looting a corpse it had already emptied — and
+   `tests/test_b4_kill_predicate.py` now asserts that run, judged both ways, still fails.
+3. **`MAX_INTENT_KINDS = 3`.** A goal naming more than three kinds is `b4_not_reached:
+   intent_too_broad` and is not judged at all, exactly as `other` is not. "Any clause of
+   the goal counts" is a fair reading of a sentence with three clauses and a meaningless
+   one for a sentence that lists everything the character can do. Three because all three
+   live goals named exactly three and none named four — a bound read off the data that
+   exists, and recorded as such.
+
+## What is NOT being fixed, deliberately
+
+**The memory gap b4-live-2 exposed stays open for the rest of Phase 2.** Nothing in
+`memory/` records which corpses the character has already emptied, so a restart cannot know,
+and it re-looted one. Repairing the memory schema mid-benchmark would change what is being
+measured. It is recorded as §12 R10's first named item and handed to Phase 3 as input.
+
+## Re-runs
+
+**B4-files ×2**, on the amended judge. Pass condition unchanged: §8.3's three clauses, both
+runs. Everything else — `kill_when`, the fixture, the model, the prompt, the tool set — is
+unchanged, and the runs above are not re-judged retroactively in the results table.
