@@ -400,3 +400,79 @@ def test_the_cli_rejects_something_that_is_not_a_run_directory(tmp_path):
         capture_output=True, text=True, cwd=REPO)
     assert done.returncode == 2
     assert "not a run directory" in done.stderr
+
+
+# --- D23: (a) must not excuse the model for asking about something it just banked ----
+
+def _report(*, last_actions: str = "", present: str = "") -> str:
+    return (
+        "[you] Anima (0x00004BF4)  hp 150/150  pos (2587,408)\n"
+        f"{present}"
+        "[your backpack 0x4001F871] (container, worn on you)\n"
+        "  0x40020090 gold x1280\n"
+        "[last actions]\n"
+        f"{last_actions}"
+        "[day] tick 900/1200 · deaths 0 · kills 12 · banked 1280"
+    )
+
+
+def test_a_serial_named_only_in_last_actions_is_not_the_report_showing_it():
+    """D23, found by B6 pair 2 and pointing the wrong way.
+
+    The model banked a gold stack — `drop_into(...) → 0x400200F3 gold x459 is now in
+    bank box` — and two calls later asked to `pick_up(0x400200F3)`. The tool refused,
+    correctly: the stack is in the bank. Check (a) searched the WHOLE report text for
+    the serial, found it in `[last actions]`, and filed the day as a harness defect.
+
+    `[last actions]` is a record of what already happened. A serial it names as
+    DEPOSITED is the report saying the thing is gone, not the report showing it. And the
+    direction of the mistake is what makes it serious: §12's rule is that harness days
+    are re-run and do not count, so a check that turns a model error into a harness one
+    hides exactly the results this project is trying to collect.
+    """
+    row = {
+        "tool_call_idx": 41, "tool_name": "pick_up",
+        "tool_input": {"serial": "0x400200F3"},
+        "outcome_kind": "refused",
+        "result_text": ("unknown serial 0x400200F3: not in current observation — "
+                        "call look"),
+        "report_before": _report(last_actions=(
+            "  drop_into(0x40020087,0x400200F3) → 0x400200F3 gold x459 is now in "
+            "bank box 0x40020087\n")),
+    }
+    assert classify_mod.classify_rows([row]) == []
+
+
+def test_a_serial_the_report_actually_lists_still_fires_a():
+    """The half (a) exists for, unchanged: the report shows it and the tool denies it."""
+    row = {
+        "tool_call_idx": 7, "tool_name": "attack",
+        "tool_input": {"serial": "0x00004BFD"},
+        "outcome_kind": "refused",
+        "result_text": ("unknown serial 0x00004BFD: not in current observation — "
+                        "call look"),
+        "report_before": _report(present=(
+            "[nearby mobiles]\n"
+            "  0x00004BFD \"an ettin\"  at (2589,410)  dist 3  criminal\n")),
+    }
+    found = classify_mod.classify_rows([row])
+    assert [f.check for f in found] == ["a"]
+    assert "0x00004BFD" in found[0].detail
+
+
+def test_the_journal_is_past_tense_too():
+    """Same argument, other section: a serial quoted in a journal line is a thing that
+    was said, not a thing that is there."""
+    row = {
+        "tool_call_idx": 12, "tool_name": "loot",
+        "tool_input": {"corpse": "0x4001F8D5"},
+        "outcome_kind": "refused",
+        "result_text": "unknown serial 0x4001F8D5: not in current observation — call look",
+        "report_before": (
+            "[you] Anima (0x00004BF4)  hp 150/150\n"
+            "[journal since your last tool result]\n"
+            "  System: 0x4001F8D5 crumbled away\n"
+            "[day] tick 900/1200"
+        ),
+    }
+    assert classify_mod.classify_rows([row]) == []

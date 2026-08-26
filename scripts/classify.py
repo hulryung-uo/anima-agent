@@ -180,6 +180,31 @@ def _bank_line(report: str) -> str:
     return ""
 
 
+#: Report sections that are a RECORD of what already happened rather than a claim about
+#: what is there now. D23: check (a)'s serial clause was a substring search over the whole
+#: report, so a gold stack the model had just DEPOSITED — named in `[last actions]` as
+#: `drop_into(...) → gold x459 is now in bank box` — counted as "the report showed it",
+#: and `pick_up` refusing that serial was filed as a harness defect. It is the opposite:
+#: the model asked for something the report had just told it was gone, and the classifier
+#: excused it. A check that turns a model error into a harness one is worse than no check,
+#: because §12's rule is that harness days are re-run and not counted.
+_PAST_TENSE_SECTIONS = ("[last actions]", "[journal since your last tool result]",
+                        "[journal]", "[reflexes]")
+
+
+def _present_tense(report: str) -> str:
+    """`report` with the sections that describe the PAST removed (D23)."""
+    out: list[str] = []
+    skipping = False
+    for line in (report or "").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            skipping = any(stripped.startswith(s) for s in _PAST_TENSE_SECTIONS)
+        if not skipping:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _contradictions(row: dict, report_before: str) -> list[str]:
     """Ways a result's stated reason can disagree with the report that preceded it."""
     text = (row.get("result_text") or "").split("\n\n")[0]
@@ -194,7 +219,7 @@ def _contradictions(row: dict, report_before: str) -> list[str]:
         out.append(f"result says no menu was open; report said {_popup_line(report_before)}")
 
     match = re.search(r"unknown serial (0x[0-9A-Fa-f]{8})", text)
-    if match and match.group(1) in report_before:
+    if match and match.group(1) in _present_tense(report_before):
         out.append(f"result calls {match.group(1)} unknown; it is in the report")
 
     match = re.search(r"refused: (0x[0-9A-Fa-f]{8}) is a mobile, not a container", text)
