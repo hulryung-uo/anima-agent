@@ -633,6 +633,12 @@ class ClaudeSdkBackend:
                     try:
                         async for message in client.receive_response():
                             state.record(message)
+                            # D20's other half: tell the day WHICH session this is as
+                            # soon as it is known, so `resume.json`'s next snapshot
+                            # carries it. §8.1's kill lands inside the first response,
+                            # and a session id that only reaches the day at the END of
+                            # one is a session id §3.2's control arm never sees.
+                            state.publish_session(day)
                     except _Misconfigured:
                         cut["reason"] = "misconfigured"
                 tg.cancel_scope.cancel()
@@ -738,6 +744,9 @@ class _EpisodeState:
 
         self.usage: dict[str, Any] = {}
         self.session_id: str | None = None
+        #: What `publish_session` has already told the day, so the per-message call is
+        #: a comparison rather than a write (D20).
+        self._published_session: str | None = None
         self.reported_turns: int | None = None
         self.terminal_reason: str | None = None
         self.result_subtype: str | None = None
@@ -782,6 +791,18 @@ class _EpisodeState:
         )
 
         if isinstance(message, SystemMessage) and message.subtype == "init":
+            # D20. The session id, at the FIRST message that carries one, rather than
+            # only at the `ResultMessage`. §3.2's control arm resumes from the id in
+            # `resume.json`, and §8.1's kill predicate fires at tick >=200 with two
+            # kills — which B1 measured, five times, to be inside the model's FIRST
+            # response (its first wake landed at tick ~750-1000). So the id was recorded
+            # once per response and the kill always came first: `--arm resume` refused
+            # every live attempt with "the killed process never reached a wake", and the
+            # two sections were mutually exclusive as written.
+            #
+            # This records a fact earlier. It does not change what the model is sent,
+            # what the day does, or when anything is billed.
+            self.session_id = getattr(message, "session_id", None) or self.session_id
             self._check_init(message.data or {})
             return
 
@@ -819,6 +840,18 @@ class _EpisodeState:
             if message.usage:
                 self.usage = message.usage
             return
+
+    def publish_session(self, day: Any) -> None:
+        """Hand the day the session id the moment it changes. Idempotent and cheap."""
+        sid = self.session_id
+        if not sid or sid == self._published_session:
+            return
+        self._published_session = sid
+        if hasattr(day, "note_session"):
+            try:
+                day.note_session(sid, self.transcript_path)
+            except Exception:  # noqa: BLE001 - a bookkeeping call never ends a day
+                pass
 
     def _check_init(self, data: dict[str, Any]) -> None:
         self.init_tools = list(data.get("tools") or [])

@@ -693,6 +693,15 @@ class _StateStub:
     def record(self, message) -> None:
         self.records += 1
 
+    def publish_session(self, day) -> None:
+        """D20: the backend tells the day which session it is, per message.
+
+        Part of `_EpisodeState`'s contract with `_one_response` now, so the double
+        carries it too — a stub that silently lacked it would let the production call
+        be deleted without a test noticing.
+        """
+        self.published = getattr(self, "published", 0) + 1
+
 
 def test_nothing_reaches_the_world_after_the_day_is_over():
     """Run d-m2's defect, as a test.
