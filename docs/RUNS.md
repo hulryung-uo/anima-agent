@@ -1990,3 +1990,72 @@ measured. It is recorded as §12 R10's first named item and handed to Phase 3 as
 **B4-files ×2**, on the amended judge. Pass condition unchanged: §8.3's three clauses, both
 runs. Everything else — `kill_when`, the fixture, the model, the prompt, the tool set — is
 unchanged, and the runs above are not re-judged retroactively in the results table.
+
+## B4 — the two re-runs, on the amended judge
+
+| tag | killed at | ended | stop | banked | deaths | `restart_check` | `intent_kinds` | advanced | continuity | intent | no_redo | **passed** |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **b4-live-3** | 251 | 1260 | `day_over` | 0 → **1956** (17 kills) | 0 | 8/8 | bank, fight, loot | **fight, loot** | ✅ | ✅ | ✅ | **PASS** |
+| **b4-live-4** | 351 | 1244 | `day_over` | 0 → **1817** (11 kills) | 0 | 8/8 | **bank** | — | ✅ | ❌ | ✅ | **FAIL** |
+
+**B4-files is 1 of 2 on the amended judge, and §8.4 requires both. B4 fails.**
+
+`intent_satisfied_first_match` is `False` on b4-live-3 as well, so the record says plainly
+that the amendment — not the model — is what changed that verdict.
+
+**Five judged restarts is §8.4's registered ceiling** ("at most 5 in total; past that, stop
+and ask"). b4-live-1, -2, -r1, -3 and -4 are those five. B4 stops here.
+
+### Why b4-live-4 failed, and why the table is not being amended a second time
+
+The goal was:
+
+```
+Gear up (plate + katana), find the four NPCs around the stand, then earn gold and bank it.
+```
+
+`intent_kinds` returns `["bank"]` — and correctly, because that sentence contains no word
+in any other row of the table. "Gear up" is not `wear`/`equip`/`armour`. "Earn gold" is not
+`attack`/`kill`/`hunt`/`fight`. The model came back from the kill and did
+`attack → loot → attack`: it resumed **earning**, which is the clause immediately before
+"and bank it", and went on to bank 1,817 gold before the day ended.
+
+So this is the third instance of one defect, and each instance was a different shape of it:
+
+1. b4-live-1/-2/-r1: the table reads a **compound** goal as its first clause only.
+2. b4-live-3: fixed by the amendment.
+3. b4-live-4: the table's **vocabulary** does not contain the words the model uses.
+   There is no `earn` kind, and "earn gold" is how a warrior says `fight`.
+
+**The table is not amended again.** Amending it once, before the runs, with a bound and a
+regression, is registration. Amending it after each failure until the runs pass is fitting
+the rule to the data — and it would be the third time this project caught itself about to
+do something anima2 did. The finding is recorded as it stands:
+
+> §8.3's `intent_kind` table maps goal TEXT to a predicate over tool calls, and the model
+> writes goals in a vocabulary the table does not share. Two of five live restarts were
+> scored as having abandoned an intention they had visibly resumed. **A goal's kind should
+> come from the harness at `set_goal` time — §1.4's own design note says exactly that
+> ("`set_goal` is separate from `remember` because of B4… a free-text goal is one a
+> machine cannot read") — and Phase 2 shipped the classifier on the reading side instead.**
+> That is the registered repair, and it belongs to Phase 3.
+
+### What B4 did establish
+
+Across five judged restarts, `restart_check` passed **8/8 every time**, and two of its rows
+are the whole of §3.2's claim:
+
+- **`goal` matched byte for byte on all five.** A `SIGKILL` mid-day, a new process, a new
+  session, and the sentence the model had written with `set_goal` came back out of
+  `goals.md` unchanged. **What survives a crash is a file, and it survived five times.**
+- **`world` matched on all five** — carried and banked unchanged across the logout.
+
+And four of the five restarted days **finished clean**: `day_over`, `deaths == 0`, banking
+2120 / 1989 / 1956 / 1817 from days that held **zero** when they were killed. The fifth
+(`resume`, the control) ran out of its halved budget at tick 1174 with 1206 banked. A
+restart did not cost a single day.
+
+The one clause failure that is a model result remains b4-live-2's redo, and the diagnosis
+it produced — §12 R10's first named item, *"which corpses I have already emptied"* — is the
+most useful thing B4 produced. `resume`, whose transcript contains that `loot`, did not
+redo. n=1 each side.
