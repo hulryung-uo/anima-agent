@@ -44,6 +44,7 @@ import json
 import shutil
 import time
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
@@ -74,6 +75,27 @@ DAY_OVER_S = 20.0
 #: tools over five minutes and nothing was watching the clock while it did. A day that
 #: can be extended by a model that keeps talking is not the same benchmark as anima2's.
 DAY_POLL_S = 0.25
+
+#: PHASE2-IMPL §6.3's preservation list, handed to the summariser at `PreCompact`.
+#:
+#: It is a list of things to KEEP and not a procedure: the summariser is a tool of the
+#: harness, not a policy of the model, and the same rule that keeps the judge out of the
+#: agent's reach (PLAN §3.1-8) applies to it.
+#:
+#: **Measured caveat, 2026-08-26 on SDK 0.2.144.** `PreCompactHookInput` carries
+#: `custom_instructions` INWARD (`types.py:366-370`), but `HookSpecificOutput`
+#: (`types.py:486-495`) has no `PreCompact` member at all — there is no typed way to
+#: send instructions back. The dict below is emitted anyway because the SDK forwards
+#: hook output to the CLI verbatim (`_internal/query.py:545`), so if the CLI honours it
+#: we get §6.3's second gain and if it does not we lose nothing. What we do NOT do is
+#: claim it lands: §6.3's first gain — a definite compaction count — is the one this
+#: hook is actually depended on for, and it needs no output at all. C17's rule.
+COMPACT_KEEP = (
+    "Keep, verbatim: the current goal; the bank box serial and what it holds; the tile "
+    "the character stands on and the tiles it has found blocked; which enemies are "
+    "alive and where; what the reflexes did and why. Drop tool results older than the "
+    "last two wakes."
+)
 
 #: What an activity cut short by one of those two deadlines is TOLD, since the sentence
 #: is what the model reads back as its tool result. "day_over" is a harness word.
@@ -137,11 +159,43 @@ class ClaudeSdkBackend:
         effort: str = "medium",
         cli_path: str | None = None,
         max_budget_usd: float = 5.0,
+        resume: str | None = None,
+        fork_session: bool = False,
+        resume_session_at: str | None = None,
+        resume_drops_turn: str | None = None,
+        autocompact: str | int | None = None,
     ) -> None:
         self.model = model
         self.effort = effort
         self.cli_path = cli_path
         self.max_budget_usd = max_budget_usd
+        #: PHASE2-IMPL §3.2's CONTROL arm, and nothing more. The registered pass
+        #: condition is B4-files — a new session handed `identity.md`, `goals.md`'s
+        #: current line, top-k memories and a `[restart]` summary. This is the other
+        #: arm: give the model its whole transcript back and see whether that is what
+        #: was needed. `None` is the files arm, which is every day this project runs
+        #: except the one or two that measure the ceiling.
+        self.resume = resume
+        #: `True` whenever `resume` is set, in practice: §3.2 forks so that the
+        #: pre-kill transcript survives as evidence rather than being appended to.
+        self.fork_session = fork_session
+        #: §3.2's answer to C11. A `SIGKILL` lands mid-response, so the transcript can
+        #: end on an assistant `tool_use` with no `tool_result` after it. These two
+        #: (`types.py:2174-2205`) fork at the last COMPLETE turn instead. A refusal is
+        #: documented as deterministic, so `_run_day` retries once WITHOUT them rather
+        #: than with the same request again.
+        self.resume_session_at = resume_session_at
+        self.resume_drops_turn = resume_drops_turn
+        #: §12 R5's investigation item, answered. The CLI takes
+        #: `--autocompact <auto|tokens>` (100k-1M) and `ClaudeAgentOptions.extra_args`
+        #: (`types.py:2091-2096`) passes arbitrary flags straight through
+        #: (`_internal/transport/subprocess_cli.py:731-745`). So the 967,000-token
+        #: threshold measured in §6.1 is NOT out of our hands after all, and a day that
+        #: wants live compaction evidence can ask for it. `None` leaves the CLI's own
+        #: default untouched, which is what every B1 regression and every registered
+        #: Phase 2 day uses — lowering it is an experiment change and has to be
+        #: registered as one (§6.5).
+        self.autocompact = autocompact
 
     # -- one session's options, shared by both entry points -------------------
 
@@ -153,6 +207,7 @@ class ClaudeSdkBackend:
         log: RunLogger | None,
         state: "_EpisodeState",
         max_turns: int,
+        truncate: bool = True,
     ) -> Any:
         """The measured option set, plus the two files a run record needs on disk.
 
@@ -204,6 +259,36 @@ class ClaudeSdkBackend:
                 pass
             return {}
 
+        async def precompact(input_data: dict, tool_use_id: str | None,
+                             context: Any) -> dict:
+            """PHASE2-IMPL §6.3. The session is about to be summarised — say so.
+
+            §2.5 had to infer a compaction from the context percentage falling twenty
+            points, and wrote in its own comment that "the SDK reports what the window
+            holds and never says it summarised". It does now (`types.py:270, 366-370`),
+            and this is the whole of what it takes to stop guessing. The heuristic is
+            deliberately NOT removed: `DayController._settle_compaction` compares the
+            two and records a disagreement, because two signals that differ is a
+            finding and picking a winner in silence is what D4 was.
+            """
+            trigger = "auto"
+            try:
+                trigger = str(input_data.get("trigger") or "auto")
+                state.compact_events.append({
+                    "trigger": trigger,
+                    "custom_instructions": input_data.get("custom_instructions"),
+                    "at": round(time.time() - state.t0, 3),
+                })
+                day = state.day
+                if day is not None and hasattr(day, "note_compaction"):
+                    day.note_compaction(trigger)
+            except Exception:  # a hook must never break the day
+                pass
+            # See `COMPACT_KEEP`: untyped on this SDK, forwarded verbatim, and not
+            # depended on. The count above is what §6.3 actually buys.
+            return {"hookSpecificOutput": {"hookEventName": "PreCompact",
+                                           "customInstructions": COMPACT_KEEP}}
+
         server = create_sdk_mcp_server(
             name=MCP_SERVER_NAME,
             version="0.1.0",
@@ -221,9 +306,29 @@ class ClaudeSdkBackend:
             strict_mcp_config=True,
             max_turns=max_turns,
             max_budget_usd=self.max_budget_usd,
-            hooks={"PostToolUse": [HookMatcher(hooks=[crosscheck], timeout=5)]},
+            hooks={"PostToolUse": [HookMatcher(hooks=[crosscheck], timeout=5)],
+                   "PreCompact": [HookMatcher(hooks=[precompact], timeout=5)]},
+            **self._resume_options(truncate=truncate),
+            **({"extra_args": {"autocompact": str(self.autocompact)}}
+               if self.autocompact is not None else {}),
             **({"cli_path": self.cli_path} if self.cli_path else {}),
         )
+
+    def _resume_options(self, *, truncate: bool = True) -> dict:
+        """§3.2's control arm, as option keys. `{}` for the files arm.
+
+        `session_id` is never set alongside these: `types.py:2007-2012` forbids it
+        unless `fork_session` is on, and the day has no reason to name its own session.
+        """
+        if not self.resume:
+            return {}
+        out: dict[str, Any] = {"resume": self.resume,
+                               "fork_session": bool(self.fork_session)}
+        if truncate and self.resume_session_at:
+            out["resume_session_at"] = self.resume_session_at
+            if self.resume_drops_turn:
+                out["resume_drops_turn"] = self.resume_drops_turn
+        return out
 
     @staticmethod
     def _versions() -> tuple[str | None, str | None]:
@@ -359,6 +464,11 @@ class ClaudeSdkBackend:
 
         sdk_version, cli_version = self._versions()
         state = _EpisodeState(runner=runner, log=log, tools=tools, t0=time.time())
+        # Before `_options`: the `PreCompact` hook closes over `state` and reaches the
+        # controller through it (§6.3), and a hook that fired on the first response
+        # would otherwise have nowhere to report.
+        state.day = day
+        state.resume_session_at_used = self.resume_session_at if self.resume else None
         options = self._options(system, tools, runner, log, state, max_turns)
 
         stop: StopReason | None = None
@@ -366,7 +476,9 @@ class ClaudeSdkBackend:
         reinject = False
         subtypes: list[str] = []
         try:
-            async with ClaudeSDKClient(options=options) as client:
+            async with self._session(ClaudeSDKClient, options, state, rebuild=(
+                    lambda: self._options(system, tools, runner, log, state, max_turns,
+                                          truncate=False))) as client:
                 await client.query(day.opening())
                 while True:
                     started = time.time()
@@ -400,6 +512,11 @@ class ClaudeSdkBackend:
                     state.flush_turn()
                     if state.result_subtype:
                         subtypes.append(state.result_subtype)
+                    # §3.3: which session this segment is, so `resume.json` gives the
+                    # control arm something to resume FROM and `meta.json.segments`
+                    # can name the transcript each half of a restarted day left.
+                    if hasattr(day, "note_session"):
+                        day.note_session(state.session_id, state.transcript_path)
 
                     note = day.note_wake(
                         event=event,
@@ -451,6 +568,40 @@ class ClaudeSdkBackend:
         return EpisodeResult(turns=state.turn_count, tool_calls=state.mcp_tool_uses,
                              stop=stop, usage=state.usage or {}, backend=backend_info,
                              wakes=day_wakes(day))
+
+    @asynccontextmanager
+    async def _session(self, client_cls: Any, options: Any, state: "_EpisodeState",
+                       *, rebuild: Any) -> Any:
+        """Open the session, and handle §3.2 step 4's one deterministic refusal.
+
+        `resume_session_at`/`resume_drops_turn` fork the control arm at the last
+        COMPLETE turn, because a `SIGKILL` lands mid-response and the transcript can
+        end on an assistant `tool_use` with no `tool_result` after it (C11). The CLI
+        validates that truncation and refuses it when the discarded range holds
+        anything it cannot attribute to the dropped turn — and the SDK documents the
+        refusal as **deterministic** (`types.py:2196-2199`).
+
+        So it is retried ONCE, and not with the same request: the truncation is dropped
+        and the session is resumed plainly. If that fails too the exception is raised
+        and `_run_day` records the day as `error` — §3.2's rule is that the control
+        arm's failure is recorded as `resume_failed` and the files arm is judged on its
+        own, and a control arm that takes the experiment down with it is worth less
+        than no control arm.
+        """
+        try:
+            client = client_cls(options=options)
+            await client.connect()
+        except Exception as exc:  # noqa: BLE001 - narrowed by the text below
+            if "Resume rejected by --resume-drops-turn:" not in str(exc):
+                raise
+            state.resume_drops_turn_rejected = True
+            state.resume_session_at_used = None
+            client = client_cls(options=rebuild())
+            await client.connect()
+        try:
+            yield client
+        finally:
+            await client.disconnect()
 
     async def _one_response(self, client: Any, state: "_EpisodeState", day: Any) -> str | None:
         """Consume one answer. Returns why it was cut short, or `None` if it finished.
@@ -533,6 +684,38 @@ def day_wakes(day: Any) -> int:
     return int(getattr(day, "wakes", 0) or 0)
 
 
+def fork_point(session_id: str, *, directory: str | None = None) -> tuple[str | None,
+                                                                         str | None]:
+    """§3.2 steps 1-3: where to re-open a transcript that was cut off mid-response.
+
+    A `SIGKILL` lands wherever it lands, so the last assistant message in the
+    transcript may carry a `tool_use` block whose `tool_result` never arrived. Resuming
+    onto that is undefined; §3.2's answer is to fork at the last **complete** turn.
+
+    "Complete" here is mechanical and deliberately conservative: walk back to the last
+    `user` message, and keep everything before it. The entry we resume AT is the one
+    just before that prompt, and the prompt itself is the turn we declare we are
+    dropping — which is exactly the pairing `resume_drops_turn` documents
+    (`types.py:2200-2205`: "the last transcript entry of the turn you are keeping" and
+    "the prompt UUID of the turn immediately after it").
+
+    Returns `(resume_session_at, resume_drops_turn)`, or `(None, None)` when the
+    transcript is unreadable or too short to fork — in which case the caller resumes
+    plainly, which is §3.2 step 4's fallback anyway.
+    """
+    try:
+        from claude_agent_sdk import get_session_messages
+
+        messages = get_session_messages(session_id, directory=directory)
+    except Exception:  # noqa: BLE001 - a missing transcript is a plain resume
+        return (None, None)
+    for i in range(len(messages) - 1, 0, -1):
+        if getattr(messages[i], "type", "") == "user":
+            return (getattr(messages[i - 1], "uuid", None),
+                    getattr(messages[i], "uuid", None))
+    return (None, None)
+
+
 class _EpisodeState:
     """Accumulates the stream into turns.jsonl rows and episode metadata."""
 
@@ -569,6 +752,19 @@ class _EpisodeState:
         self.hook_texts: dict[str, str] = {}
         self.hook_mismatches: list[str] = []
         self.error: str | None = None
+        #: PHASE2-IMPL §6.3. One entry per `PreCompact`, with its `trigger`. Kept here
+        #: as well as forwarded to the controller so that `meta.json.backend` records
+        #: it even for an episode, which has no day controller to forward it to.
+        self.compact_events: list[dict[str, Any]] = []
+        #: §3.2 step 4. Which of the two resume shapes actually opened the session, and
+        #: whether the truncating one was refused — a `ProcessError` carrying
+        #: `Resume rejected by --resume-drops-turn:` is documented as deterministic
+        #: (`types.py:2196-2199`), so it is recorded rather than retried identically.
+        self.resume_session_at_used: str | None = None
+        self.resume_drops_turn_rejected = False
+        #: The `DayController`, so the `PreCompact` hook can reach it. `None` for an
+        #: episode. Set before `_options` builds the hook that closes over this state.
+        self.day: Any = None
 
     # -- stream --------------------------------------------------------------
 
@@ -725,6 +921,17 @@ class _EpisodeState:
             "transcript_path": self.transcript_path,
             "hook_events": len(self.hook_events),
             "hook_mismatches": self.hook_mismatches,
+            # §6.3: the definite count, next to §2.5's guess in `meta.json.day`.
+            "compactions_hook": len(self.compact_events),
+            "compact_events": self.compact_events[:20],
+            # §3.2: which arm this segment ran, on the record rather than in the
+            # command line that started it.
+            "arm": "resume" if backend.resume else "files",
+            "resume": backend.resume,
+            "fork_session": bool(backend.fork_session),
+            "resume_session_at_used": self.resume_session_at_used,
+            "resume_drops_turn_rejected": self.resume_drops_turn_rejected,
+            "autocompact": backend.autocompact,
         }
 
     # -- turns.jsonl ---------------------------------------------------------

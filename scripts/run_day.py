@@ -13,6 +13,16 @@ output is the shape of §2.2's argument. A day whose wakes are all `idle` is a d
 model slept through; a day whose wakes are all `damage` cost what §2.7 predicted a
 fight costs.
 
+`--resume <run_dir>` is PHASE2-IMPL §3's other half: the same day, in a second process,
+after the first one was killed. It writes into the SAME run directory (C15 — the tool
+call, wake and turn counters are seeded from `resume.json` so the join rule and the
+running-max calculation still hold across the seam), it does NOT re-stage (§3.5 — a
+second `[WipeItems` would delete the day's own corpses and a second
+`enforce_gold_provenance` would break the claim that the gold was earned), and it opens
+a **new session** by default. `--arm resume` is §3.2's control arm and hands the model
+its old transcript back instead; it is the ceiling this project is measuring itself
+against, not the thing it claims.
+
 Nothing is computed for the screen. Every number here is read back out of `meta.json`
 and `day.jsonl` afterwards, and `scripts/classify.py` applies the checklist to the same
 rows.
@@ -33,8 +43,10 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, not an installed entry po
     sys.path.insert(0, str(REPO_ROOT))
 
 from anima_agent.controller import day as day_mod  # noqa: E402
+from anima_agent.controller import resume as resume_mod  # noqa: E402
 from anima_agent.controller.episode import WatchingLogger  # noqa: E402
 from anima_agent.scenarios import mock_day, warrior_day  # noqa: E402
+from anima_agent.staging import warrior as staging  # noqa: E402
 from anima_agent.tools.v1 import TOOLS_V1  # noqa: E402
 
 SCENARIO_NAMES = ("mock_day", "warrior_day")
@@ -81,13 +93,100 @@ def build_scenario(name: str, args, run_dir):
     raise SystemExit(f"unknown scenario {name!r} (have: {', '.join(SCENARIO_NAMES)})")
 
 
-def build_backend(args):
+def build_backend(args, state=None):
+    """The backend, and — on a restart — which of §3.2's two arms it is.
+
+    `state` is `None` for a normal day and for the files arm, which is the registered
+    pass condition: a NEW session, handed identity, the standing goal, top-k memories
+    and a `[restart]` summary, and nothing else. `--arm resume` is the control: the
+    session id out of `resume.json`, forked so that the pre-kill transcript survives as
+    evidence, and truncated at the last complete turn because a `SIGKILL` lands
+    mid-response (§3.2's C11 clause).
+
+    The budget is the other thing a restart changes, and C9 is why: `spent_usd` only
+    advances at a wake, so the response that was in flight when the process died is
+    unbilled anywhere. The restarted session gets HALF the nominal remainder rather
+    than all of it, and `meta.json` says `spent_unaccounted` next to the number.
+    """
     if args.backend != "claude_sdk":
         raise SystemExit(f"unknown backend {args.backend!r}")
-    from anima_agent.llm.claude_sdk import ClaudeSdkBackend
+    from anima_agent.llm.claude_sdk import ClaudeSdkBackend, fork_point
 
+    budget = args.max_cost_usd
+    resume_id = at = drops = None
+    if state is not None:
+        budget = round(state.restart_budget(args.max_cost_usd), 4)
+        if args.arm == "resume":
+            resume_id = state.session_id
+            if not resume_id:
+                raise SystemExit(
+                    "--arm resume needs a session_id in resume.json and there is none; "
+                    "the killed process never reached a wake")
+            at, drops = fork_point(resume_id, directory=str(REPO_ROOT))
     return ClaudeSdkBackend(model=args.model, effort=args.effort,
-                            cli_path=args.cli_path, max_budget_usd=args.max_cost_usd)
+                            cli_path=args.cli_path, max_budget_usd=budget,
+                            resume=resume_id, fork_session=bool(resume_id),
+                            resume_session_at=at, resume_drops_turn=drops,
+                            autocompact=args.autocompact)
+
+
+def restart_scenario(args, log, state, prior):
+    """Rebuild the day a killed process was living, WITHOUT staging it again (§3.5).
+
+    Returns `(scenario, b1)` in `build_scenario`'s shape, so `main` below does not
+    branch twice on the same question.
+
+    The mock is honest about what it cannot do: `CombatMockBody` lives in the dead
+    process's memory, so a restarted mock day gets a FRESH world with the same seed and
+    `meta.json` says `resume_world: "fresh"`. That makes it a rehearsal of the plumbing
+    and not evidence about continuity — the evidence is `tests/test_canned_restart_day`,
+    which destroys the controller rather than the world, and the live arm (P2-F).
+    """
+    name = prior.get("scenario") or args.scenario
+    if name == "mock_day":
+        scenario, _ = build_scenario("mock_day", args, log.run_dir)
+        return dataclasses.replace(scenario, day_ticks=state.day_ticks), None
+
+    b1 = warrior_day.B1(
+        run_dir=log.run_dir,
+        host=args.host, port=args.port, bridge=args.cli_path_bridge,
+        data_dir=args.data_dir,
+        day_ticks=state.day_ticks,
+        tick_s=args.tick_s if args.tick_s_set else warrior_day.TICK_S,
+        wall_s=args.wall_s if args.wall_s_set else warrior_day.WALL_S,
+        max_turns=args.max_turns, bandages=args.bandages,
+        prey_target=args.prey_target, prey_cycle_s=args.prey_cycle_s)
+    seg = int(state.seg) + 1
+    restart_meta: dict = {}
+
+    def make_body():
+        scene, info = staging.restage_warrior(
+            log.run_dir, host=args.host, port=args.port, bridge=args.cli_path_bridge,
+            data_dir=args.data_dir, seg=seg, meta=prior)
+        # `B1.reflexes`, `B1.attach` and `B1.confirm` all read `b1.scene`; setting it
+        # here is what makes the three of them work on the restart path unchanged.
+        b1.scene = scene
+        restart_meta.update(info)
+        return scene.ipc, {**dict(scene.meta), "restart": info}
+
+    def attach(loop, controller):
+        # §3.5: the restart's GM is `GuardedGm(guard=True)` from its first command —
+        # the unrestricted staging GM does not exist on this path — and its rows go in
+        # `gm_commands.jsonl` under `phase: "restart"` so the file says which process
+        # issued them. `b1.keeper` is assigned so `B1.confirm` reuses this session for
+        # §8.4's second reading instead of paying the relogin cooldown again.
+        keeper = staging.WorldKeeper(
+            b1.scene, host=args.host, port=args.port, bridge=args.cli_path_bridge,
+            run_dir=log.run_dir, prey=b1.prey, target=b1.prey_target,
+            cycle_s=b1.prey_cycle_s, phase="restart")
+        b1.keeper = keeper
+        return keeper.attach(loop, controller)
+
+    scenario = dataclasses.replace(b1.scenario, make_body=make_body)
+    b1.attach = attach          # noqa: SLF001 - the one seam a restart needs
+    b1.restart_meta = restart_meta
+    b1.seg = seg
+    return scenario, b1
 
 
 def _args_text(args: dict) -> str:
@@ -142,6 +241,34 @@ class Narrating(day_mod.DayController):
         return note
 
 
+def _restart_meta(args, state, b1) -> dict | None:
+    """§8.2's `b4` block, as far as this script can fill it before the day runs."""
+    if state is None:
+        return None
+    block = {
+        "arm": args.arm,
+        "seg": int(state.seg) + 1,
+        "killed_at_tick": int(state.ticks_done),
+        "resumed_from": state.written_at,
+        "goal_at_kill": state.goal_current,
+        "goal_sha_at_kill": state.goal_sha,
+        "banked_at_kill": int(state.banked),
+        "spent_unaccounted": bool(state.spent_unaccounted),
+        "held_at_kill": state.held_at_kill,
+        "session_id_at_kill": state.session_id,
+    }
+    # What `restage_warrior` learned — the orphan cleanup, the relogin gap, the new
+    # bridge log — is NOT merged here: it does not exist until `make_body` runs, which
+    # is inside `day_mod.run`. It arrives in `meta.json` under `restart` because
+    # `make_body` returns it as staging metadata, which is the one channel that runs at
+    # the right moment.
+    # The mock cannot preserve a world across processes; saying so is the difference
+    # between a rehearsal and a claim.
+    if b1 is None:
+        block["resume_world"] = "fresh"
+    return {"b4": block}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", default="mock_day", choices=SCENARIO_NAMES)
@@ -164,6 +291,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs-root", default=str(REPO_ROOT / "runs"))
     parser.add_argument("--cli-path", default=None)
     parser.add_argument("--quiet", action="store_true", help="verdict and run dir only")
+    cont = parser.add_argument_group("continuity — B4 (§3)")
+    cont.add_argument("--resume", default=None, metavar="RUN_DIR",
+                      help="continue the day in RUN_DIR from its resume.json (§3.3)")
+    cont.add_argument("--arm", default="files", choices=("files", "resume"),
+                      help="§3.2: 'files' is the registered claim, 'resume' the control")
+    cont.add_argument("--snapshot-ticks", type=int,
+                      default=day_mod.DAY_SNAPSHOT_TICKS,
+                      help="how often resume.json is written (§3.3)")
+    cont.add_argument("--autocompact", default=None, metavar="auto|TOKENS",
+                      help="§12 R5: the CLI's own --autocompact, passed through. "
+                           "Leaving it alone is the registered condition; setting it "
+                           "is an experiment change")
     world = parser.add_argument_group("the staged pocket (§7)")
     world.add_argument("--ettins", type=int, default=2)
     world.add_argument("--prey-gap", type=int, default=4)
@@ -198,17 +337,36 @@ def main(argv: list[str] | None = None) -> int:
     # this project measured its costs on (§9.3).
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
-    log = WatchingLogger.create(args.runs_root, args.scenario)
-    scenario, b1 = build_scenario(args.scenario, args, log.run_dir)
-    backend = build_backend(args)
+    state = prior = None
+    if args.resume:
+        # The SAME directory (C15). `resume.json` is the contract between the process
+        # that died and this one, and `meta.json` is what §3.5 rebuilds the pocket
+        # from — no third file, and nothing re-staged.
+        run_dir = Path(args.resume)
+        log = WatchingLogger(run_dir)
+        state = resume_mod.read_resume(run_dir)
+        prior = log.read_meta()
+        scenario, b1 = restart_scenario(args, log, state, prior)
+    else:
+        log = WatchingLogger.create(args.runs_root, args.scenario)
+        scenario, b1 = build_scenario(args.scenario, args, log.run_dir)
+    backend = build_backend(args, state)
     Narrating.quiet = args.quiet
 
     print(f"=== {scenario.name} · {backend.name} {args.model} effort={args.effort} "
           f"· day_ticks={scenario.day_ticks} tick_s={scenario.tick_s:g} "
-          f"idle={args.idle_wake_ticks} cap=${args.max_cost_usd:g}"
+          f"idle={args.idle_wake_ticks} cap=${backend.max_budget_usd:g}"
           f"{' · tag=' + args.tag if args.tag else ''}", flush=True)
     print(f"goal: {scenario.goal}", flush=True)
     print(f"tools: {len(TOOLS_V1)}", flush=True)
+    if state is not None:
+        print(f"resume: arm={args.arm} seg={state.seg + 1} "
+              f"tick {state.ticks_done}/{state.day_ticks} "
+              f"({state.ticks_left} left) · spent ${state.spent_usd:.4f}"
+              f"{' (a response was unbilled)' if state.spent_unaccounted else ''} "
+              f"· deaths {len(state.deaths)} kills {state.kills} "
+              f"banked {state.banked}", flush=True)
+        print(f"goal in flight: {state.goal_current!r}", flush=True)
 
     t0 = time.time()
     run = day_mod.run(scenario, backend, log=log, tools=TOOLS_V1, tag=args.tag,
@@ -217,7 +375,10 @@ def main(argv: list[str] | None = None) -> int:
                       on_tool_call=make_printer(args.quiet),
                       reflexes=None if b1 is None else b1.reflexes,
                       attach=None if b1 is None else b1.attach,
-                      confirm=None if b1 is None else b1.confirm)
+                      confirm=None if b1 is None else b1.confirm,
+                      resume=state, snapshot_ticks=args.snapshot_ticks,
+                      seg=0 if state is None else int(state.seg) + 1,
+                      extra_meta=_restart_meta(args, state, b1))
     wall = time.time() - t0
 
     verdict, result, day = run.verdict, run.result, run.day

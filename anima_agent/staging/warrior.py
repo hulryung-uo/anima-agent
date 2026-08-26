@@ -58,7 +58,10 @@ boundary rather than dropping it:
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import signal
 import threading
 import time
 from dataclasses import dataclass, field
@@ -164,6 +167,27 @@ DIAGONALS: tuple[tuple[int, int], ...] = ((1, 1), (-1, -1), (1, -1), (-1, 1))
 
 #: `stage_pinned_prey`'s own readback budget (`village.py:3323-3364`).
 PIN_RETRIES = 2
+
+#: PHASE2-IMPL §3.5, step 1. Staging writes it; the restart reads it and kills what is
+#: still holding a socket. `IpcBody.spawn` calls `subprocess.Popen` without a process
+#: group of its own (`anima2/ipc_body.py:302-310`), so a parent that dies of `SIGKILL`
+#: leaves the bridge orphaned and alive — which is exactly the shape of a real crash
+#: and is therefore what §8.1 deliberately does NOT clean up for us.
+PIDS_NAME = "pids.json"
+
+#: §3.5 step 2. `SIGTERM`, then this long, then `SIGKILL`. Two seconds is what the
+#: bridge needs to close its socket politely; past that the shard's own
+#: `NetState.Dispose` path (`PacketHandlers.cs:2489-2492`) will take the connection
+#: away from it anyway when we log back in.
+ORPHAN_TERM_GRACE_S = 2.0
+
+#: §12 R6, and the reason this constant exists at all. `bridge.log` is opened in append
+#: mode, so a restart that reused it would find the PREVIOUS process's `map data
+#: loaded` immediately and declare the new bridge ready before it had read a single
+#: map file. Each restart gets a numbered log of its own and `_check_bridge_data` reads
+#: that one. Naming the trap here is the point: reusing the function is what makes the
+#: bug silent.
+RESTART_BRIDGE_LOG = "bridge-restart-{n}.log"
 
 #: The commands the day's GM may issue at all (§8.2). Matched as a prefix, because
 #: `[Add Ettin` carries its argument. `[Go` is on the list because `find_mobile_near`
@@ -381,6 +405,11 @@ def stage_warrior(
     try:
         serial = ipc.ready["player"]["serial"]
         _check_bridge_data(bridge_log)
+        # §3.5 step 1. Written the moment the bridge exists rather than at the end of
+        # staging: a crash between here and the return would still leave an orphan, and
+        # a `pids.json` that only lists successful stagings is a cleanup that works
+        # everywhere except where it is needed.
+        write_pids(run_dir, bridge_pid=_pid_of(ipc))
         login_throttle(GM_RELOGIN_COOLDOWN_S)
 
         gm_stderr: IO[Any] = open(gm_bridge_log, "ab", buffering=0)
@@ -431,6 +460,262 @@ def stage_warrior(
         finally:
             stderr.close()
         raise
+
+
+# --- the restart (PHASE2-IMPL §3.5) ----------------------------------------------------
+
+
+def pids_path(run_dir: str | Path) -> Path:
+    return Path(run_dir) / PIDS_NAME
+
+
+def write_pids(run_dir: str | Path, *, bridge_pid: int | None = None,
+               gm_pid: int | None = None) -> dict:
+    """Merge what we know about this run's subprocesses into `pids.json` (§3.5).
+
+    Merged rather than overwritten because the two bridges are spawned minutes apart
+    and by different code paths, and a file that only ever holds the last one would
+    leave the other orphaned exactly when a restart needs it gone.
+    """
+    path = pids_path(run_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current: dict[str, Any] = {}
+    if path.exists():
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:  # pragma: no cover - a torn file is not a reason
+            current = {}                                          # to fail to record
+    current.setdefault("started_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
+    if bridge_pid:
+        current["bridge_pid"] = int(bridge_pid)
+    if gm_pid:
+        current["gm_pid"] = int(gm_pid)
+    path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    return current
+
+
+def read_pids(run_dir: str | Path) -> dict:
+    path = pids_path(run_dir)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:  # pragma: no cover - defensive
+        return {}
+
+
+def _pid_of(thing: Any) -> int | None:
+    """The OS pid behind a body, a GM, or a raw `Popen`, whichever we were handed."""
+    for getter in (lambda o: o.current_pid(),
+                   lambda o: o._inner._proc.pid,  # noqa: SLF001 - IpcBody's own field
+                   lambda o: o._proc.pid,         # noqa: SLF001
+                   lambda o: o.body._proc.pid,    # noqa: SLF001 - GmControl -> IpcBody
+                   lambda o: o.pid):
+        try:
+            pid = getter(thing)
+        except Exception:  # noqa: BLE001 - each shape is tried, none is required
+            continue
+        if pid:
+            return int(pid)
+    return None
+
+
+def reap(pid: int) -> None:
+    """Clear `pid` if it is a zombie child of THIS process. Best effort, never raises.
+
+    A dead process that nobody has waited on still answers `kill(pid, 0)`, so without
+    this a bridge that obeyed `SIGTERM` would be reported as still alive and §8.2's
+    `orphans` row would fail a restart that had in fact cleaned up. In production the
+    orphan's parent is the process we killed, so init reaps it and this is a no-op —
+    which is exactly why the case is easy to miss until something spawns the bridge
+    from the same process that cleans it up.
+    """
+    try:
+        os.waitpid(int(pid), os.WNOHANG)
+    except (OSError, ChildProcessError):
+        pass
+
+
+def pid_alive(pid: int) -> bool:
+    """`kill(pid, 0)`. `EPERM` counts as alive — somebody else owns it, but it is there."""
+    reap(pid)
+    try:
+        os.kill(int(pid), 0)
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+    return True
+
+
+def kill_orphans(run_dir: str | Path, *, grace_s: float = ORPHAN_TERM_GRACE_S,
+                 poll_s: float = 0.1) -> dict:
+    """§3.5 step 2: `SIGTERM`, two seconds, `SIGKILL`, and then CHECK.
+
+    The check at the end is the part that matters. §8.2's `orphans` row asserts that no
+    pre-restart bridge is alive, and it asserts it because a bridge still holding a
+    socket is a second client for the same character — ServUO will hand the character
+    to whichever logged in last (`PacketHandlers.cs:2489-2492`), and the loser keeps
+    pumping observations at a body it no longer drives.
+
+    Returns `{"pids": [...], "killed": [...], "alive": [...]}`. `alive` being non-empty
+    is not raised here: `restart_check` is where a harness failure is declared, and it
+    declares it with all eight rows in front of it rather than on the first one.
+    """
+    pids = [int(v) for k, v in (read_pids(run_dir) or {}).items()
+            if k.endswith("_pid") and v]
+    live = [pid for pid in pids if pid_alive(pid)]
+    for pid in live:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:  # pragma: no cover - it died between the check and the signal
+            pass
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline and any(pid_alive(p) for p in live):
+        time.sleep(poll_s)
+    for pid in [p for p in live if pid_alive(p)]:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:  # pragma: no cover
+            pass
+    time.sleep(poll_s)
+    still = [pid for pid in live if pid_alive(pid)]
+    return {"pids": pids, "killed": [p for p in live if p not in still], "alive": still}
+
+
+def staged_from_meta(meta: dict) -> dict:
+    """§3.5's "no new file is needed": `StagedWarrior`'s fields, out of `meta.json`.
+
+    `stage_warrior` already writes every one of them (`:405-418`) because the run record
+    needed them, so a restart reads the record instead of a second file that could
+    disagree with it. The one thing this does NOT return is `ipc` — a body is a live
+    connection and there is nothing to restore about the dead one.
+    """
+    stand = meta.get("stand") or [0, 0, 0]
+    serial = meta.get("player_serial")
+    return {
+        "serial": int(str(serial), 16) if isinstance(serial, str) else int(serial or 0),
+        "account": meta.get("account"),
+        "stand": (int(stand[0]), int(stand[1]), int(stand[2])),
+        "shops": dict(meta.get("shops") or {}),
+        "reach": dict(meta.get("reach") or {}),
+        "walled_in": list(meta.get("walled_in") or []),
+        "diagonals": tuple(tuple(int(v) for v in d)
+                           for d in (meta.get("diagonals") or ())),
+        "data_dir": meta.get("data_dir"),
+        "bridge": meta.get("bridge"),
+    }
+
+
+def restage_warrior(
+    run_dir: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 2594,
+    bridge: str | None = None,
+    data_dir: str | None = None,
+    seg: int = 1,
+    meta: dict | None = None,
+) -> tuple[StagedWarrior, dict]:
+    """Log the same character back in — and stage NOTHING (§3.5).
+
+    This is the half of §3.5 that is a refusal. A restart does not re-run `[WipeItems`
+    (it would delete the day's own corpses and loot, and `looted_gold` would stop
+    meaning anything), does not re-run `gm.stage` or `[Set Str` (the character would be
+    healed and re-equipped mid-day by a GM), and above all does not re-run
+    `enforce_gold_provenance` — the whole B1 claim is that the gold in the box was
+    earned, and a GM deleting coins at tick 600 falsifies it from outside the character.
+
+    So what happens here is only: kill the orphan bridge, wait out the shard's relogin
+    cooldown, log in again, and check that the character that came back is the same one.
+
+    Three facts make it work, all read out of ServUO's source rather than assumed
+    (`Server/Network/PacketHandlers.cs:2474-2505`):
+
+    1. "Account In Use" is only raised for a DIFFERENT character on the account
+       (`check != m`). Ours has one character, so it can never fire.
+    2. A live `NetState` on the same character is **disposed** and the new connection
+       takes over — so even an orphan we failed to kill loses the character to us.
+    3. The character comes back with the same serial, the same tile, the same pack and
+       the same bank box. It is not a new character, and that is the entire reason B4
+       is a benchmark about intention rather than about respawning.
+
+    Returns `(scene, meta)` where `meta` is what §8.2 wants recorded — the orphan
+    cleanup, the new bridge log, the relogin gap.
+    """
+    run_dir = Path(run_dir)
+    meta = dict(meta or {})
+    if not meta:
+        meta_path = run_dir / "meta.json"
+        if not meta_path.exists():
+            raise StagingFailed(f"no meta.json in {run_dir} — nothing to restage from")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    staged = staged_from_meta(meta)
+    if not staged["serial"]:
+        raise StagingFailed(f"meta.json in {run_dir} has no player_serial")
+
+    started = time.monotonic()
+    orphans = kill_orphans(run_dir)
+
+    bridge = bridge or staged["bridge"] or str(default_bridge_path())
+    data_dir = data_dir or staged["data_dir"] or DEFAULT_DATA_DIR
+    account = staged["account"]
+    if not account:
+        raise StagingFailed(f"meta.json in {run_dir} has no account to log back in as")
+
+    # §12 R6. A NEW log file, and `_check_bridge_data` reads that one. Appending to
+    # `bridge.log` would find the dead process's `map data loaded` on the first read.
+    bridge_log = run_dir / RESTART_BRIDGE_LOG.format(n=seg)
+    login_throttle(GM_RELOGIN_COOLDOWN_S)
+    stderr: IO[Any] = open(bridge_log, "ab", buffering=0)
+    ipc = ResilientIpcBody.spawn(
+        host, port, account, account,
+        bridge=bridge, pump_ms=PUMP_MS, response_timeout_s=RESPONSE_TIMEOUT_S,
+        data_dir=data_dir, stderr=stderr)
+    try:
+        serial = ipc.ready["player"]["serial"]
+        if int(serial) != int(staged["serial"]):
+            # §3.5's last paragraph: a different serial is a different character, and a
+            # day that keeps running on one produces a verdict that is a lie.
+            raise StagingFailed(
+                f"restart logged in as 0x{int(serial):08X} but the day was staged for "
+                f"0x{staged['serial']:08X} — that is a different character")
+        _check_bridge_data(bridge_log)
+        write_pids(run_dir, bridge_pid=_pid_of(ipc))
+    except BaseException:
+        try:
+            ipc.close()
+        finally:
+            stderr.close()
+        raise
+
+    scene = StagedWarrior(
+        ipc=ipc, serial=int(serial), account=account, stand=staged["stand"],
+        shops=staged["shops"], reach=staged["reach"], walled_in=staged["walled_in"],
+        diagonals=staged["diagonals"],
+        # The SAME `gm_commands.jsonl`: §3.5 says the restart's GM appends with
+        # `phase: "restart"`, so the file answers "who moved the gold" across both
+        # processes rather than one of them.
+        journal=GmJournal(run_dir / "gm_commands.jsonl"),
+        bridge_log=bridge_log, gm_bridge_log=run_dir / "gm_bridge.log",
+        meta={**{k: v for k, v in meta.items()
+                 if k in ("account", "player_serial", "stand", "shops", "reach",
+                          "walled_in", "diagonals", "data_dir", "bridge", "shard",
+                          "character_name")},
+              "restarted": True})
+    restart_meta = {
+        "seg": seg,
+        "orphan_bridges_killed": len(orphans["killed"]),
+        "orphan_pids": orphans["pids"],
+        "orphan_pids_alive": orphans["alive"],
+        "restart_gap_s": round(time.monotonic() - started, 2),
+        "restart_bridge_log": bridge_log.name,
+        # §8.2's `bridge` row reads this rather than the file, so the evidence for the
+        # check and the check itself travel together in `meta.json`. The tail only:
+        # what the row asks is whether `map data loaded` appeared in the restart's OWN
+        # log (§12 R6), and two thousand characters is far more than that needs.
+        "restart_bridge_log_tail": bridge_log.read_text(errors="replace")[-2000:],
+        "player_serial": f"0x{int(serial):08X}",
+    }
+    return scene, restart_meta
 
 
 def _check_bridge_data(bridge_log: Path) -> None:
@@ -727,12 +1012,19 @@ class WorldKeeper:
     def __init__(self, scene: StagedWarrior, *, host: str = "127.0.0.1", port: int = 2594,
                  bridge: str | None = None, run_dir: str | Path,
                  prey: str = PREY, target: int = PREY_TARGET,
-                 cycle_s: float = PREY_CYCLE_S) -> None:
+                 cycle_s: float = PREY_CYCLE_S, phase: str = "day") -> None:
         self.scene = scene
         self.host, self.port = host, port
         self.bridge = bridge or str(default_bridge_path())
         self.run_dir = Path(run_dir)
         self.prey, self.target, self.cycle_s = prey, target, cycle_s
+        #: PHASE2-IMPL §3.5. `"restart"` for the GM a restarted day opens, so that
+        #: `gm_commands.jsonl` says which process issued each command. The guard is not
+        #: a parameter and never will be: §3.5's decision is that the unrestricted GM
+        #: **does not exist** on the restart path, and `GuardedGm` below is constructed
+        #: with its default `guard=True` in both phases so that a future caller cannot
+        #: quietly open a staging-grade GM in the middle of a day.
+        self.phase = phase
         self.gm: GuardedGm | None = None
         self.watcher: PreyWatcher | None = None
         self._stderr: IO[Any] | None = None
@@ -747,13 +1039,14 @@ class WorldKeeper:
             raw = GmControl.spawn(self.host, self.port, bridge=self.bridge,
                                   stderr=self._stderr)
             self.gm = GuardedGm(raw, journal, player_serial=self.scene.serial,
-                                phase="day")
+                                phase=self.phase)
             self.gm.hide()
             # Stand in the pocket. `find_mobile_near` reads the GM's OWN observation
             # window, so a GM that logged in somewhere else cannot see what it just
             # spawned — the lookup misses, nothing is pinned, and the counter honestly
             # reports `lost` while a roamer is loose (`village.py:3341-3352`).
             self.gm.go(self.scene.stand[0], self.scene.stand[1])
+            write_pids(self.run_dir, gm_pid=_pid_of(raw))
             self.watcher = PreyWatcher(
                 loop, self.gm, stand=self.scene.stand, player_serial=self.scene.serial,
                 diagonals=self.scene.diagonals, clock=controller.clock, prey=self.prey,

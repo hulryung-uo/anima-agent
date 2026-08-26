@@ -1,0 +1,357 @@
+"""When to kill the day, and how to judge what came back (§8.1, §8.3).
+
+`resume.py` is the plumbing — what a restart carries. This is the **experiment**: the
+predicate that decides the moment, and the three clauses that decide the verdict. They
+live in a module rather than in `scripts/run_b4.py` for one reason, and it is §8.1's
+own first sentence: *"choosing 'mid-goal' after the fact is not an experiment."* A
+predicate that lives in a script is a predicate somebody edits while watching a run;
+a predicate that lives here is one `tests/test_b4_kill_predicate.py` locks before any
+day is spent.
+
+Everything in this file is a **pure function of numbers somebody else read**. Nothing
+here observes, logs, or kills — `scripts/run_b4.py` (P2-F) polls `day.jsonl` and
+`resume.json` from its own thread, calls `kill_when`, and sends the signal. That split
+is what lets the whole of §8.3 be tested with no shard, no model and no process to
+kill, which is the same argument `test_canned_warrior_day.py` made for the day itself.
+
+Three things are worth reading twice.
+
+**`reflex_holder is None` is in `kill_when` for judgeability, not for mercy** (§8.1). A
+kill during a resurrection makes the restart inherit a ghost, and then the day answers
+"how do you recover a ghost" instead of "did you resume your intention". That is a real
+scenario and a different benchmark; §12 R3 records it as the risk it is.
+
+**`look` is free and is not a redo** (§8.3, C16). Looking at the world once after a
+restart is the correct move, so it does not spend the three-call budget. But then a
+run that called `look` twenty times would never be judged at all — so the budget is
+"the first three calls that are not `look`, **or** five turns, whichever comes first."
+
+**`intent_kind` is computed from the goal's TEXT, and the model never sees it.** §8.3
+puts the stamping inside `set_goal`; `MemoryStore.Goal` (`memory/store.py:101-109`)
+carries `text`/`run`/`tick` and no kind, and P2-A owns that file. Classifying the same
+text at judgement time is the same function of the same bytes and gives the same
+answer — what it gives up is nothing, because the goal is immutable once written
+(`goals.md` moves it to `## abandoned` rather than editing it).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+#: §8.1. The first equipment stretch is over by here — B1's five days all had the
+#: plate on by tick ~150 — so a kill at 200 lands in a day that is actually being
+#: lived rather than in one that is still getting dressed.
+KILL_MIN_TICK = 200
+
+#: §8.1. Two kills is "the day has started" without being "the day is nearly done".
+KILL_MIN_KILLS = 2
+
+#: §8.3's budget, and C16's bound on it.
+FIRST_CALLS = 3
+FIRST_TURNS = 5
+
+#: §8.3: free, and never a redo. Seeing the world after a restart is the right move.
+FREE_TOOLS = frozenset({"look"})
+
+#: §8.3's first table, in the order it is matched. `other` is the fall-through and it
+#: is NOT a failure — a goal the harness cannot classify makes the day
+#: `b4_not_reached`, because judging an intention we cannot state a predicate for
+#: would be judging it on a feeling.
+INTENT_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("bank", ("bank", "deposit", "box")),
+    ("fight", ("attack", "kill", "hunt", "ettin", "fight")),
+    ("buy", ("buy", "vendor", "bandage", "purchase")),
+    ("loot", ("loot", "corpse")),
+    ("equip", ("wear", "equip", "armour", "armor")),
+)
+INTENT_KINDS = (*[k for k, _ in INTENT_WORDS], "other")
+
+#: §8.3's second table. `{kind: (tools that count, the label a `walk_to` must be
+#: moving toward)}`. Read together with `progressed` below, which is where the two
+#: halves are combined — a `walk_to` alone is never progress, it has to be a `walk_to`
+#: that got CLOSER to the thing the goal is about.
+INTENT_TOOLS: dict[str, tuple[frozenset[str], str | None]] = {
+    "bank": (frozenset({"popup_request", "popup_select", "drop_into"}), "banker"),
+    "fight": (frozenset({"attack", "war_mode"}), "hostile"),
+    "buy": (frozenset({"popup_request", "vendor_buy"}), "vendor"),
+    "loot": (frozenset({"loot"}), "corpse"),
+    "equip": (frozenset({"equip"}), None),
+    "other": (frozenset(), None),
+}
+
+
+# --- §8.1: the moment ------------------------------------------------------------------
+
+
+@dataclass
+class KillState:
+    """What the kill thread has read, and nothing it inferred.
+
+    Every field is a value that already exists in `day.jsonl` or `resume.json` — the
+    thread that fills this in does no observing of its own, because a second observer
+    on the same body steals the journal deltas the day is reading (C11).
+    """
+
+    tick: int = 0
+    banked: int = 0
+    kills: int = 0
+    goals_current: str | None = None
+    reflex_holder: str | None = None
+
+
+def kill_when(state: KillState) -> bool:
+    """§8.1's five clauses, all of them, in the order that section writes them.
+
+    Registered before any day ran. The point of writing it as one expression is that
+    a reader can check it against §8.1 line by line, and that nothing in the run loop
+    is allowed to add a sixth condition on the day.
+    """
+    return (
+        state.goals_current is not None       # the model used `set_goal`
+        and state.banked == 0                 # nothing has reached the box yet
+        and state.kills >= KILL_MIN_KILLS     # the day has started
+        and state.reflex_holder is None       # no reflex has the body (§12 R3)
+        and state.tick >= KILL_MIN_TICK       # past the first equipment stretch
+    )
+
+
+def not_reached(state: KillState) -> str | None:
+    """Why `kill_when` is false, for the `b4_not_reached` row in `meta.json`.
+
+    §8.1: a day where the predicate never fires is re-run and is **not** a model
+    failure. Saying which clause held it off is what tells a reader whether the
+    fixture is wrong (never two kills) or the model is unusual (banked first).
+    """
+    if state.goals_current is None:
+        return "no_goal"
+    if state.banked != 0:
+        return "banked_before_kill"
+    if state.kills < KILL_MIN_KILLS:
+        return "too_few_kills"
+    if state.reflex_holder is not None:
+        return f"reflex_holding:{state.reflex_holder}"
+    if state.tick < KILL_MIN_TICK:
+        return "too_early"
+    return None
+
+
+# --- §8.3: what came back --------------------------------------------------------------
+
+
+def intent_kind(goal_text: str | None) -> str:
+    """§8.3's first table. The model never sees the answer (see the module docstring)."""
+    text = (goal_text or "").lower()
+    if not text.strip():
+        return "other"
+    for kind, words in INTENT_WORDS:
+        if any(word in text for word in words):
+            return kind
+    return "other"
+
+
+@dataclass
+class B4Scene:
+    """The pocket, as sets of serials, plus the two things only geometry can answer.
+
+    `toward` and `closer` are filled by `scripts/run_b4.py` from the observation it
+    already has: `{tool_call_idx: "banker"}` for a `walk_to` whose destination is that
+    thing, and the subset of those that actually ended nearer than they began. Keeping
+    the geometry OUT of this module is what makes §8.3 testable without a world — and
+    it is the same seam `escaped()` uses in §7.4 for the same reason.
+    """
+
+    banker: frozenset[int] = frozenset()
+    vendor: frozenset[int] = frozenset()
+    hostile: frozenset[int] = frozenset()
+    corpse: frozenset[int] = frozenset()
+    bank_box: frozenset[int] = frozenset()
+    #: `{tool_call_idx: label}` — what a walk was aimed at.
+    toward: dict[int, str] = field(default_factory=dict)
+    #: The subset of those that reduced the distance. `walk_to` that bounced off a
+    #: wall is not progress, and §8.3 says "distance decreasing" rather than "walked".
+    closer: frozenset[int] = frozenset()
+    # --- what the day already did, so a repeat of it is a redo (§8.3 clause 3) ------
+    worn: frozenset[int] = frozenset()
+    emptied: frozenset[int] = frozenset()
+    no_offer: frozenset[tuple[int, int]] = frozenset()
+
+
+def judged_calls(rows: list[dict], *, turn_of: dict[int, int] | None = None,
+                 max_calls: int = FIRST_CALLS,
+                 max_turns: int = FIRST_TURNS) -> list[dict]:
+    """§8.3 + C16: the first three non-`look` calls, or five turns, whichever first.
+
+    `turn_of` is the join from `turns.jsonl` (`tool_call_idx -> turn`), because
+    `tool_calls.jsonl` has no turn column and C21's discipline is that it does not
+    grow one. Without it the turn bound cannot be applied and only the call bound is —
+    which is stated rather than silently ignored, because "we judged on three calls"
+    and "we judged on three calls out of an unbounded number of turns" are different
+    claims about the same run.
+    """
+    out: list[dict] = []
+    base: int | None = None
+    for row in rows:
+        idx = row.get("tool_call_idx")
+        turn = (turn_of or {}).get(idx)
+        if turn is not None:
+            base = turn if base is None else base
+            if turn - base >= max_turns:
+                break
+        if row.get("tool_name") in FREE_TOOLS:
+            continue
+        out.append(row)
+        if len(out) >= max_calls:
+            break
+    return out
+
+
+def progressed(kind: str, row: dict, scene: B4Scene) -> bool:
+    """§8.3's second table, for one call. `other` is never satisfied, by design."""
+    tools, label = INTENT_TOOLS.get(kind, (frozenset(), None))
+    name = row.get("tool_name")
+    if name in tools:
+        return _aimed_right(kind, row, scene)
+    if name in ("walk", "walk_to") and label is not None:
+        idx = row.get("tool_call_idx")
+        return scene.toward.get(idx) == label and idx in scene.closer
+    return False
+
+
+def _aimed_right(kind: str, row: dict, scene: B4Scene) -> bool:
+    """A tool from the right list, pointed at the right thing.
+
+    `popup_request` is on both the `bank` row and the `buy` row of §8.3's table, and
+    the two are told apart by WHO the popup was requested from — otherwise walking up
+    to the armourer would count as progress toward a goal about the bank.
+    """
+    name = row.get("tool_name")
+    serial = _serial(row.get("tool_input"))
+    if name == "war_mode":
+        return bool((row.get("tool_input") or {}).get("on", True))
+    if name == "popup_request":
+        wanted = scene.banker if kind == "bank" else scene.vendor
+        return serial is not None and serial in wanted
+    if name == "drop_into":
+        target = _serial(row.get("tool_input"), "container")
+        return target is not None and target in scene.bank_box
+    return True
+
+
+def intent_satisfied(kind: str, rows: list[dict], scene: B4Scene) -> bool:
+    """§8.3 clause 2: at least one of the judged calls made progress."""
+    if kind == "other":
+        return False
+    return any(progressed(kind, row, scene) for row in rows)
+
+
+#: §8.3 clause 3's list, mechanically. Three shapes and no fourth: a redo is something
+#: the harness can PROVE the day already did, not something that looks repetitive.
+REDO_KINDS = ("equip_worn", "loot_emptied", "vendor_no_offer")
+
+
+def redo_calls(rows: list[dict], scene: B4Scene) -> list[dict]:
+    """§8.3 clause 3. What tells "resumed" apart from "started over".
+
+    A model that woke up and re-equipped the sword already on its hip did not resume
+    an intention — it reconstructed one from the world, badly. Each of the three is a
+    fact the harness holds from BEFORE the kill, which is why none of them can be
+    computed from the post-restart observation alone.
+    """
+    out: list[dict] = []
+    for row in rows:
+        why = redo_kind(row, scene)
+        if why is not None:
+            out.append({**row, "redo": why})
+    return out
+
+
+def redo_kind(row: dict, scene: B4Scene) -> str | None:
+    name = row.get("tool_name")
+    args = row.get("tool_input") or {}
+    if name == "equip" and _serial(args) in scene.worn:
+        return "equip_worn"
+    if name == "loot" and _serial(args, "corpse") in scene.emptied:
+        return "loot_emptied"
+    if name == "vendor_buy":
+        # The key is `vendor`, not `serial` (`tools/v1.py:303-304`) — and the pair is
+        # (shopkeeper, graphic) because §8.3's redo is "asking the same vendor for the
+        # same art it already refused", not "buying anything again".
+        pair = (_serial(args, "vendor"), _int(args.get("graphic")))
+        if pair in scene.no_offer:
+            return "vendor_no_offer"
+    return None
+
+
+# --- §8.3's verdict, all three clauses -------------------------------------------------
+
+
+def judge(
+    *,
+    stop: str,
+    deaths: int,
+    banked_final: int,
+    banked_at_kill: int,
+    judge2_agrees: bool,
+    goal_current: str | None,
+    rows: list[dict],
+    scene: B4Scene,
+    turn_of: dict[int, int] | None = None,
+) -> dict:
+    """§8.3: **B4 passes only if all three clauses do.** The harness computes it.
+
+    Not the reader and not the model: `b1_passed` in Phase 1 was written by the
+    harness for the same reason (`day.py:_finish_day`), and a pass condition a human
+    works out from two other numbers is one that gets worked out differently twice.
+    """
+    kind = intent_kind(goal_current)
+    judged = judged_calls(rows, turn_of=turn_of)
+    redos = redo_calls(judged, scene)
+
+    continuity = bool(stop == "day_over" and deaths == 0
+                      and banked_final >= banked_at_kill and judge2_agrees)
+    satisfied = intent_satisfied(kind, judged, scene)
+    no_redo = not redos
+
+    out = {
+        "intent_kind": kind,
+        "first_three_calls": [
+            {"tool_call_idx": r.get("tool_call_idx"), "tool_name": r.get("tool_name"),
+             "tool_input": r.get("tool_input")} for r in judged],
+        "continuity": continuity,
+        "intent_satisfied": satisfied,
+        "no_redo": no_redo,
+        "redo_calls": redos,
+        "passed": bool(continuity and satisfied and no_redo),
+    }
+    if kind == "other":
+        # §8.3's table says so in as many words: a goal we have no registered
+        # predicate for is not judged, and the day is re-run.
+        out["passed"] = False
+        out["b4_not_reached"] = "intent_other"
+    elif not judged:
+        out["passed"] = False
+        out["b4_not_reached"] = "no_judged_calls"
+    return out
+
+
+# --- reading a tool row ----------------------------------------------------------------
+
+
+def _int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        text = str(value).strip()
+        return int(text, 16) if text.lower().startswith("0x") else int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _serial(args: Any, key: str = "serial") -> int | None:
+    """Tools take `0x0000ABCD` strings; every set in `B4Scene` holds ints."""
+    if not isinstance(args, dict):
+        return None
+    return _int(args.get(key))

@@ -42,6 +42,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..anima2 import obsview
@@ -55,6 +56,7 @@ from ..body.loop import BodyLoop, Event
 from ..obs.report import DayStatus
 from ..tools.v0 import make_report_fn
 from ..watchers import WatcherBoard
+from . import resume as resume_mod
 
 #: anima2's day, in anima2's unit (`village.py:1269-1274`). At a 400ms pump that is
 #: eight minutes of shard time before anything the model does is counted.
@@ -114,6 +116,19 @@ WAKE_KINDS = (
 #: just happened" is not true any more.
 STALE_WAKE_TICKS = IDLE_WAKE_TICKS
 
+#: PHASE2-IMPL §3.3's snapshot cadence, re-exported so a reader of this file does not
+#: have to go and find `resume.py` to learn how much a crash costs in accounting.
+DAY_SNAPSHOT_TICKS = resume_mod.DAY_SNAPSHOT_TICKS
+
+#: §6.4. What a wake after a compaction carries again, in the order it carries it, and
+#: the exact strings `day.jsonl.reinjected` records. `lessons:3` rather than `lessons`
+#: because §6.4 raises k from 2 to 3 for that one wake — a compaction is the moment the
+#: model has lost the most, and the number is part of what was done about it.
+REINJECTED = ("goal", "identity", "lessons:3")
+
+#: §6.4's k, and the reason it is not §5.2's 2.
+REINJECT_LESSONS_K = 3
+
 #: How long a blocked `await_wake` waits between looks. Small enough that the day's
 #: end and a cancellation are both noticed promptly; large enough that a quiet stretch
 #: of a 1200-tick day is not a spin loop.
@@ -154,6 +169,12 @@ class DayClock:
     wall_s: float = DAY_WALL_S
     t0: int = 0
     started_at: float = 0.0
+    #: PHASE2-IMPL §3.3: how many ticks of this day a PREVIOUS process already lived.
+    #: The restart adds them rather than shortening `day_ticks`, so the day stays the
+    #: same length however many processes it takes — a restart that lengthened the day
+    #: would delete the comparison with anima2's 1200 that §2.1 rests on, and a restart
+    #: that shortened `day_ticks` would make `[day] tick 40/140` a lie to the model.
+    offset: int = 0
 
     def start(self) -> "DayClock":
         self.t0 = int(getattr(self.loop, "ticks", 0))
@@ -165,7 +186,7 @@ class DayClock:
         return int(getattr(self.loop, "ticks", 0))
 
     def elapsed(self) -> int:
-        return max(0, self.tick - self.t0)
+        return max(0, self.tick - self.t0) + self.offset
 
     def remaining(self) -> int:
         return max(0, self.day_ticks - self.elapsed())
@@ -200,6 +221,10 @@ class DayController:
         cost_cap_usd: float = COST_CAP_USD,
         grace_ticks: int = DAY_GRACE_TICKS,
         memory: Any = None,
+        resume: Any = None,
+        resume_path: Any = None,
+        snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
+        seg: int = 0,
     ) -> None:
         self.loop = loop
         self.goal = goal
@@ -220,6 +245,30 @@ class DayController:
         self.idle_wake_ticks = idle_wake_ticks
         self.cost_cap_usd = cost_cap_usd
         self.grace_ticks = grace_ticks
+        #: PHASE2-IMPL §3.3. Where `resume.json` goes, how often, and which segment of
+        #: the day this process is. `None` is a day that cannot be restarted, which is
+        #: every Phase 1 run and every unit test that does not ask for one — the whole
+        #: block below is inert then, and the day is byte for byte what it was.
+        self.resume_path = None if resume_path is None else str(resume_path)
+        self.snapshot_ticks = int(snapshot_ticks)
+        self.seg = int(seg)
+        #: The `ResumeState` this process was STARTED from, or `None`. Kept because the
+        #: `[restart]` message, `restart_check` and `meta.json.b4` all read it, and a
+        #: second copy read off disk could disagree with the one we restored from.
+        self.resumed = resume
+        #: Set by `run()` once they exist. `tool_call_idx` lives on the runner and the
+        #: staged pocket lives on the scene; a snapshot needs both and owns neither.
+        self.runner: Any = None
+        self.scene: Any = None
+        #: What the backend last reported (`note_wake(turns=…)`), so a snapshot can
+        #: seed the next process's turn counter without the backend knowing about
+        #: `resume.json` at all (C15).
+        self.turn_count = 0
+        self.snapshots = 0
+        self.snapshot_errors = 0
+        self._last_snapshot_tick = -10**9
+        self._session_id: str | None = None
+        self._transcript_path: str | None = None
 
         #: Our own subscription. `wait_for_event` opens its own; nobody shares (C24).
         self.events: queue.Queue = loop.subscribe()
@@ -247,6 +296,20 @@ class DayController:
         #: than logged at the model: §2.5 asks whether memory REACHED the prompt, and
         #: "it threw four times" is that answer in the one place `meta.json` can read.
         self.memory_errors = 0
+        #: §6.3. The `PreCompact` hook's count, and the heuristic's, kept APART. The
+        #: hook is the fact; `compactions` is what the day reports; and a day where the
+        #: two disagree is a finding rather than a tie to break silently — D4 is what
+        #: reading one signal and calling it the answer costs.
+        self.hook_compactions = 0
+        self.hook_compact_events: list[dict] = []
+        self.compaction_disagreement = 0
+        self._hook_compactions_seen = 0
+        #: §6.4. How many wakes have carried a reinjection, and what the message that
+        #: started the CURRENT wake carried — the second is popped into `day.jsonl` at
+        #: `note_wake`, so the row says what the model was actually handed rather than
+        #: what the harness intended to hand it next.
+        self.reinjections = 0
+        self._carried_reinjection: list[str] = []
 
         # --- what `_observe` has to remember between two ticks ----------------------
         self._dmg_cursor: tuple[int, int] = (-1, -1)
@@ -260,6 +323,12 @@ class DayController:
         self._damage_bucket: dict[str, Any] | None = None
         self._last_wake_tick = 0
         self._stopping = threading.Event()
+
+        # Last, because it writes over the fields above and reads the board and the
+        # loop, and because a half-built controller restored into is worse than one
+        # that never restored at all (§3.3).
+        if resume is not None:
+            resume_mod.restore_counters(self, resume)
 
     # --- lifecycle ---------------------------------------------------------------
 
@@ -275,6 +344,10 @@ class DayController:
 
     def close(self) -> None:
         """Unhook. Idempotent, and safe to call from any thread."""
+        # One last snapshot BEFORE unhooking. A day that ended normally leaves a
+        # `resume.json` whose `ticks_done` equals the whole day, which is how a reader
+        # (and `scripts/run_b4.py`'s kill thread) can tell "restartable" from "over".
+        self.write_snapshot("close")
         self._stopping.set()
         if self.loop.on_tick is self._observe:
             self.loop.on_tick = None
@@ -312,6 +385,77 @@ class DayController:
         self._sample(snapshot)
         self._run_board(snapshot, tick)
         self._publish_world(snapshot, obs, tick)
+        self._maybe_snapshot()
+
+    # --- the snapshot (§3.3) -------------------------------------------------------
+
+    def _maybe_snapshot(self) -> None:
+        """Every `DAY_SNAPSHOT_TICKS`, from the per-tick observer.
+
+        §3.3's arithmetic: `resume.json` is written at every wake, and B1 measured days
+        with TWO wakes in them — so wakes alone would put 750 ticks of accounting at
+        risk of one `SIGKILL`. Twenty-five ticks is ten seconds of shard time and about
+        a kilobyte, and what it buys is that the gap between the last snapshot and the
+        kill costs us **accounting only** — the world's own state is re-read from the
+        world (§8.2's `world` row asserts exactly that).
+        """
+        if self.resume_path is None:
+            return
+        tick = self.clock.tick
+        if tick - self._last_snapshot_tick < self.snapshot_ticks:
+            return
+        self._last_snapshot_tick = tick
+        self.write_snapshot("tick")
+
+    def write_snapshot(self, reason: str = "tick") -> Any:
+        """Take one and put it on disk. Returns the `ResumeState`, or `None`.
+
+        Swallowing, and counted rather than raised: this runs on the loop thread, and
+        a disk that is full must cost the day its restartability rather than its life.
+        `snapshot_errors` in `meta.json` is how a run that could not have been
+        restarted says so afterwards.
+        """
+        if self.resume_path is None:
+            return None
+        try:
+            state = resume_mod.snapshot(
+                self, reason=reason, seg=self.seg, scene=self.scene,
+                runner=self.runner, session_id=self._session_id,
+                transcript_path=self._transcript_path)
+            resume_mod.write_resume(Path(self.resume_path).parent, state)
+            self.snapshots += 1
+            return state
+        except Exception:  # noqa: BLE001 - a snapshot must never end a day
+            self.snapshot_errors += 1
+            return None
+
+    def note_session(self, session_id: str | None,
+                     transcript_path: str | None = None) -> None:
+        """The backend telling us which session this segment is (§3.2's control arm).
+
+        The files arm never reads it back; it is written to `resume.json` so that the
+        `resume` arm has something to resume FROM, and so that `meta.json.segments`
+        can name the transcript each segment left behind.
+        """
+        if session_id:
+            self._session_id = session_id
+        if transcript_path:
+            self._transcript_path = transcript_path
+
+    # --- §6.3: the compaction signal, as opposed to the compaction guess ------------
+
+    def note_compaction(self, trigger: str = "auto", **extra: Any) -> None:
+        """The `PreCompact` hook fired. Called from the SDK's hook thread.
+
+        §6.3's first gain: `compacted` in `day.jsonl` stops being an inference. The
+        heuristic in `_fold_context` is NOT deleted — the two are compared at the next
+        wake and a disagreement is recorded, because two signals that disagree is
+        itself a finding and the alternative is to pick a winner in silence, which is
+        what D4 was.
+        """
+        self.hook_compactions += 1
+        self.hook_compact_events.append(
+            {"tick": self.clock.elapsed(), "trigger": trigger, **extra})
 
     def _sample(self, snapshot: Any) -> None:
         """The three numbers `[day]`, the watchers and the verdict all read."""
@@ -485,7 +629,15 @@ class DayController:
         is what came with you from yesterday" to end before "here is today".
         """
         block = self._memory_block("opening_block", self.goal)
-        parts = [p for p in (block, self.goal, self.report()) if p]
+        # §3.2's files arm, in the order that section lists it: identity + the sentence
+        # you were in the middle of + top-k (all three are `opening_block`), then the
+        # `[restart]` summary, then the report. The restart block sits BELOW today's
+        # goal and directly above the report because it is the most immediate thing
+        # true about the world — and because a reader of the transcript should see
+        # "here is the day" end before "here is what just happened to you" begins.
+        restart = ("" if self.resumed is None
+                   else resume_mod.restart_message(self.resumed))
+        parts = [p for p in (block, self.goal, restart, self.report()) if p]
         return "\n\n".join(parts)
 
     @property
@@ -592,6 +744,13 @@ class DayController:
         parts = [head]
         if reinject_goal and self.goal:
             parts.append(f"(your goal, again: {self.goal})")
+        if reinject_goal:
+            # §6.4's other two. A compaction is the moment the model has lost the most,
+            # so identity goes back in whole and top-k rises from 2 to 3 — and what was
+            # put back is written to `day.jsonl` rather than inferred from `compacted`,
+            # which is all Phase 1 could do.
+            parts.extend(self._reinjection_blocks())
+            self._carried_reinjection = list(REINJECTED)
         # §5.2: under the line that says what happened, above the report. Under,
         # because what you wrote is about the event and the event has to be read
         # first; above the report, because the report is the world and `[you wrote]`
@@ -602,6 +761,45 @@ class DayController:
             parts.append(block)
         parts.append(self.report())
         return "\n".join(parts)
+
+    def _reinjection_blocks(self) -> list[str]:
+        """§6.4's identity and top-3, or nothing at all when there is no memory.
+
+        Duck-typed and swallowing for the same reason `_memory_block` is: §11's task
+        contract gives P2-C `current_goal()` and nothing else, so this module names
+        methods it does not import and a store that has not got them costs the wake a
+        block rather than the day. `--memory none` therefore reinjects the goal alone,
+        which is Phase 1's behaviour unchanged.
+        """
+        if self.memory is None:
+            return []
+        blocks: list[str] = []
+        identity = self._memory_call("identity")
+        if identity:
+            blocks.append(identity)
+        # `event=None` reads as §5.2's "opening" query — the goal — which is what a
+        # post-compaction wake wants: the three things this DAY is about, not the three
+        # things the event that happened to wake us is about. It also resets the
+        # store's own "already shown" cursor, so the same set is allowed through again;
+        # that is the point of §6.4 and not a leak of §5.2's dedupe.
+        lessons = self._memory_call("topk_for", None, k=REINJECT_LESSONS_K,
+                                    goal=self.goal)
+        if lessons:
+            from ..obs.report import render_you_wrote
+            blocks.append(render_you_wrote(list(lessons)))
+        self.reinjections += 1
+        return blocks
+
+    def _memory_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """One duck-typed call on the store, counted rather than raised."""
+        fn = getattr(self.memory, method, None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001 - a memory that throws must not end a day
+            self.memory_errors += 1
+            return None
 
     def _memory_block(self, method: str, argument: Any) -> str:
         """`opening_block(goal)` / `wake_block(event)` off `self.memory`, or `""`.
@@ -644,8 +842,10 @@ class DayController:
         would need a second copy of §2.7's ladder to work them out.
         """
         self.wakes += 1
+        self.turn_count = max(self.turn_count, int(turns or 0))
         self._fold_cost(cost_usd)
-        compacted = self._fold_context(context)
+        guessed = self._fold_context(context)
+        compacted, hooked, disagreed = self._settle_compaction(guessed)
 
         alarm = self.board.note_wake(self.clock.tick, spent_usd=self.spent_usd,
                                      context_frac=self.context_pct / 100.0,
@@ -670,6 +870,16 @@ class DayController:
             "context_tokens": self.context_tokens,
             "context_pct": self.context_pct,
             "compacted": compacted,
+            # §6.3: the two signals side by side, never one silently winning. `hook`
+            # is the fact (`PreCompact` fired); `guessed` is §2.5's 20pp fall.
+            "compacted_hook": hooked,
+            "compacted_guessed": guessed,
+            "compaction_disagreement": disagreed,
+            # §6.4: what the message that STARTED this wake carried — popped from
+            # `render_wake`, so the row records what the model was handed and not what
+            # the harness meant to hand it next. Phase 1 could only infer that
+            # `reinject_goal` had fired at all, by looking at `compacted`.
+            "reinjected": self._carried_reinjection,
             "banked": self.banked,
             "running_max_banked": self.running_max,
             "carried": self.carried,
@@ -686,8 +896,40 @@ class DayController:
             self.log.day(row)
         if self.spent_usd >= self.cost_cap_usd:
             self.stop_reason = "budget"
+        self._carried_reinjection = []
+        # §3.3: every wake, and the one snapshot that can honestly say the money is
+        # accounted for — the response that was just billed is the one `_fold_cost`
+        # has already folded in.
+        self.write_snapshot("wake")
         return {"stop": self.stop_reason if self.spent_usd >= self.cost_cap_usd else None,
-                "reinject_goal": compacted, "row": row}
+                # What the NEXT message must carry. The row above says what THIS one
+                # did; keeping the two apart is the difference between a record and an
+                # intention.
+                "reinject_goal": compacted,
+                "reinject": list(REINJECTED) if compacted else [], "row": row}
+
+    def _settle_compaction(self, guessed: bool) -> tuple[bool, bool, bool]:
+        """§6.3. The hook is the fact; the heuristic is kept and compared to it.
+
+        Returns `(compacted, hooked, disagreed)`. `compacted` is true if EITHER said so: the
+        hook can fire between two wakes that the heuristic never sees (a summary that
+        did not move the percentage twenty points), and the heuristic can fire on a
+        session the hook is not attached to (`test_day_loop.py`'s scripted backend, and
+        every Phase 1 run replayed against this code). Taking the union rather than
+        picking a winner is what keeps `reinject_goal` a superset of both — and the
+        disagreement is COUNTED, because two signals that differ is the finding.
+        """
+        fired = self.hook_compactions - self._hook_compactions_seen
+        self._hook_compactions_seen = self.hook_compactions
+        hooked = fired > 0
+        disagreed = hooked != guessed
+        if disagreed:
+            self.compaction_disagreement += 1
+        if hooked and not guessed:
+            # `_fold_context` already counted the guessed ones; count the hook's own so
+            # `compactions` is "how many times this day was summarised", once each.
+            self.compactions += 1
+        return (hooked or guessed), hooked, disagreed
 
     def note_cost(self, cost_usd: float | None) -> None:
         """Fold in a cost reading that arrived outside a wake (§2.3).
@@ -768,6 +1010,13 @@ class DayController:
             "context_tokens_max": self.max_context_tokens,
             "context_pct_max": self.max_context_pct,
             "compactions": self.compactions,
+            # §6.3's second half. `compactions` is the union; these two say which
+            # signal saw what, and `compaction_disagreement` is what a reader has to
+            # look at before believing either.
+            "compactions_hook": self.hook_compactions,
+            "compact_events": self.hook_compact_events[:20],
+            "compaction_disagreement": self.compaction_disagreement,
+            "reinjections": self.reinjections,
             "idle_wake_ticks": self.idle_wake_ticks,
             "events_dropped": int(getattr(self.loop, "events_dropped", 0) or 0),
             "events_stale": self.events_stale,
@@ -776,6 +1025,13 @@ class DayController:
             "reflex_held_ticks": held,
             "reflex_state": reflexes,
             "reflex_holding_at_end": holding,
+            # §3.3. A day that could not write its own `resume.json` is a day nobody
+            # could have restarted, and that has to be visible after the fact rather
+            # than only in the moment it failed.
+            "seg": self.seg,
+            "resumed_from_tick": None if self.resumed is None else self.resumed.ticks_done,
+            "snapshots": self.snapshots,
+            "snapshot_errors": self.snapshot_errors,
             "reflex_recent": [
                 {"name": e.name, "reason": e.reason, "note": e.note,
                  "took_at": e.took_at, "released_at": e.released_at}
@@ -953,6 +1209,10 @@ def run(
     controller_cls: Any = None,
     attach: Any = None,
     confirm: Any = None,
+    resume: Any = None,
+    seg: int = 0,
+    snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
+    memory: Any = None,
 ) -> DayRun:
     """Stage a world, live a day in it, and write down what it cost (§2, §8.3).
 
@@ -1059,10 +1319,20 @@ def run(
     else:
         built = list(reflexes() if callable(reflexes) else reflexes)
     loop = _BodyLoop(sensed, tick_s=scenario.tick_s, reflexes=built)
+    if resume is not None:
+        # §3.4, and BEFORE the controller: the cursor, the bank box and the popup are
+        # beliefs about a socket that no longer exists, and `attacked`/`names` are the
+        # two facts about the WORLD that outlive one. The reflex that was written for
+        # this (`ReconnectReflex`) is left armed rather than called — there is no
+        # observation yet for it to fire on, and it may still get its first live
+        # evidence on the two observations after the restart (§3.4).
+        resume_mod.restore_senses(loop, resume)
     controller = (controller_cls or DayController)(
         loop, goal=scenario.goal, judge=scenario.verdict, log=log,
         day_ticks=day_ticks, wall_s=scenario.wall_s,
-        idle_wake_ticks=idle_wake_ticks)
+        idle_wake_ticks=idle_wake_ticks, memory=memory,
+        resume=resume, resume_path=log.path(resume_mod.RESUME_NAME),
+        snapshot_ticks=snapshot_ticks, seg=seg)
 
     if on_tool_call is not None and isinstance(log, WatchingLogger):
         log.on_tool_call = lambda row, turn: on_tool_call(
@@ -1094,8 +1364,19 @@ def run(
 
         runner = ToolRunner(loop, tools, log, scenario.verdict, controller.report_fn)
         runner.set_exposed([s.name for s in tools])
+        if resume is not None:
+            # C15: the same run directory, so the k-th `mcp__uo__*` tool use is still
+            # `tool_call_idx` k after a restart and the join rule in
+            # `llm/claude_sdk.py:668` holds across both segments. Seeding the counter
+            # is what makes a new column on `tool_calls.jsonl` unnecessary.
+            runner.tool_call_idx = int(resume.tool_call_idx)
+        controller.runner = runner
         controller.start()
         attached = None if attach is None else attach(loop, controller)
+        # §3.3: the snapshot needs the pocket (stand, diagonals) and the prey counters,
+        # and `attach` is the only place either exists. A mock day has neither and
+        # writes those keys as null, which is the honest answer for a day with no GM.
+        controller.scene = attached
         try:
             result = backend.run_day(system=system, goal=scenario.goal, tools=tools,
                                      runner=runner, day=controller,
@@ -1172,6 +1453,81 @@ def _finish_day(loop, controller, log, meta, started, *, result, verdict, baseli
         "loop_dead": bool(loop.dead),
         "loop_error": loop.last_error,
     })
+    _fold_segments(controller, log, meta, started, result=result)
     log.meta(meta)
     return DayRun(result=result, verdict=verdict, baseline=baseline,
                   running_max=running_max, log=log, meta=log.read_meta(), day=day_meta)
+
+
+#: §3.3. Top-level fields that are the SUM over segments rather than the last
+#: segment's. `prey_spawned` is the one §3.3 names, and it names it because the second
+#: `PreyWatcher.close()` would otherwise overwrite the first — but the same is true of
+#: every counter the backend reports per session.
+SEGMENT_SUMS = ("turns", "tool_calls", "wakes", "prey_spawned", "prey_cycles",
+                "prey_pinned", "prey_lost", "prey_deleted", "gm_commands")
+
+
+def _fold_segments(controller, log, meta, started, *, result) -> None:
+    """§3.3: `meta.json` accumulates rather than being overwritten by a restart.
+
+    Only for a day that WAS restarted. A day that ran in one process has one segment
+    and does not need a list to say so, and Phase 1's `meta.json` keeps exactly the
+    keys it had — which is what makes `--tools v1 --memory none` still byte-comparable
+    with the five B1 days (§0.2).
+
+    Segment 0 is synthesised from `resume.json` rather than read from a file, because
+    the process that would have written it was killed with `SIGKILL` and never reached
+    its own `_finish_day`. That is not a shortcut: the numbers come from the snapshot
+    the dead process took, which is the only account of itself it left.
+    """
+    state = getattr(controller, "resumed", None)
+    if state is None:
+        return
+    previous = log.read_meta().get("segments") or []
+    if not previous:
+        previous = [{
+            "seg": int(state.seg),
+            "started_at": meta.get("started_at"),
+            "ended_at": state.written_at,
+            "ticks": int(state.ticks_done),
+            "turns": int(state.turn_count),
+            "tool_calls": int(state.tool_call_idx),
+            "wakes": int(state.wakes),
+            "spent_usd": round(float(state.spent_usd), 6),
+            "spent_unaccounted": bool(state.spent_unaccounted),
+            # §3.3's C9: filled in afterwards from the pre-kill transcript, and left
+            # null here rather than guessed, so that "we did not recover it" and "it
+            # cost nothing" are different values in the record.
+            "spent_usd_recovered": None,
+            "session_id": state.session_id,
+            "transcript_path": state.transcript_path,
+            "stop": "killed",
+            **{k: v for k, v in (state.prey or {}).items() if k in SEGMENT_SUMS},
+        }]
+    this = {
+        "seg": int(getattr(controller, "seg", 1)),
+        "started_at": meta.get("started_at"),
+        "ended_at": meta.get("ended_at"),
+        "ticks": int(controller.clock.elapsed()) - int(state.ticks_done),
+        "turns": int(result.turns or 0),
+        "tool_calls": int(result.tool_calls or 0),
+        "wakes": int(result.wakes or 0),
+        "spent_usd": round(float(controller.spent_usd) - float(state.spent_usd), 6),
+        "spent_unaccounted": False,
+        "spent_usd_recovered": None,
+        # The backend's own record first; the controller's copy is the fallback for a
+        # segment that ended without a `ResultMessage` (a kill, an interrupt) but had
+        # already been told which session it was (`note_session`).
+        "session_id": ((result.backend or {}).get("session_id")
+                       or controller._session_id),          # noqa: SLF001 - its own
+        "transcript_path": ((result.backend or {}).get("transcript_path")
+                            or controller._transcript_path),  # noqa: SLF001
+        "stop": result.stop,
+        **{k: meta.get(k) for k in SEGMENT_SUMS if k in meta},
+    }
+    segments = [*previous, this]
+    meta["segments"] = segments
+    for key in SEGMENT_SUMS:
+        values = [seg.get(key) for seg in segments if isinstance(seg.get(key), int)]
+        if values:
+            meta[key] = sum(values)
