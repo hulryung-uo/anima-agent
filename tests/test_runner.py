@@ -246,3 +246,95 @@ def test_a_broken_judge_does_not_fail_the_tool(tmp_path):
 def test_dispatch_accepts_missing_args(tmp_path, args):
     runner, loop, log = make_runner(tmp_path, [echo_tool("look")])
     assert runner.dispatch("look", args).ok is True
+
+
+# --- D9: one call, one row (PHASE2-IMPL §11's P2-F, found by the B5 sweep) ------------
+
+def _rows(log):
+    import json
+    path = log.tool_calls_path
+    if not path.exists():
+        return []
+    return [json.loads(t) for t in path.read_text().splitlines() if t.strip()]
+
+
+def test_a_call_after_the_day_is_over_writes_exactly_one_row(tmp_path):
+    """D9. `executed` is the backend's "did the runner already write this row?".
+
+    `ToolRunner.close()` writes a `refused` row and used not to move the counter, so
+    `llm/claude_sdk.py:_on_tool_result` concluded the SDK had rejected the input before
+    any handler ran and wrote a SECOND row — `schema_rejected` — for the same
+    `tool_use_id`. Found in the B5 sweep, where a probe that kept calling after the
+    clock ran out reported six tool calls and had made three.
+
+    It matters beyond the count: B6's entire pass condition is `tool_calls(D2) <=
+    tool_calls(D1)`, and a day whose model talked past the end of the clock would have
+    had its calls silently doubled on one side of that comparison.
+    """
+    from anima_agent.body.loop import BodyLoop
+    from anima_agent.body.sensed import SensedBody
+    from anima_agent.runlog import RunLogger
+    from anima_agent.scenarios.mock_bank import MOCK_BANK
+    from anima_agent.tools.runner import ToolRunner
+    from anima_agent.tools.v0 import TOOLS_V0
+
+    loop = BodyLoop(SensedBody(MOCK_BANK.make_body(), tick_s=0), tick_s=0)
+    loop.start()
+    assert loop.wait_ready(5)
+    try:
+        log = RunLogger(tmp_path / "run")
+        runner = ToolRunner(loop, TOOLS_V0, log, None, None)
+        runner.dispatch("look", {})
+        before = runner.executed
+
+        runner.close("the day is over — nothing you do now reaches the world")
+        result = runner.dispatch("look", {})
+
+        assert result.outcome.kind == "refused"
+        assert runner.executed == before + 1, (
+            "the row was written here, so the backend must not write a second one")
+        rows = _rows(log)
+        assert len(rows) == 2
+        assert [r["outcome_kind"] for r in rows] == [None, "refused"] or \
+               rows[-1]["outcome_kind"] == "refused"
+        assert "schema_rejected" not in [r["outcome_kind"] for r in rows]
+    finally:
+        loop.stop(5)
+
+
+def test_arguments_this_runner_rejected_itself_write_exactly_one_row(tmp_path):
+    """D9's other half: `_reject` writes the row, so the counter moves there too.
+
+    And the counter is deliberately NOT moved inside `record_schema_rejection`, which
+    the backend calls for the case where no row exists at all — moving it there would
+    make the next real tool result skip its own row instead.
+    """
+    from anima_agent.body.loop import BodyLoop
+    from anima_agent.body.sensed import SensedBody
+    from anima_agent.runlog import RunLogger
+    from anima_agent.scenarios.mock_bank import MOCK_BANK
+    from anima_agent.tools.runner import ToolRunner
+    from anima_agent.tools.v0 import TOOLS_V0
+
+    loop = BodyLoop(SensedBody(MOCK_BANK.make_body(), tick_s=0), tick_s=0)
+    loop.start()
+    assert loop.wait_ready(5)
+    try:
+        log = RunLogger(tmp_path / "run")
+        runner = ToolRunner(loop, TOOLS_V0, log, None, None)
+
+        before = runner.executed
+        result = runner.dispatch("walk", {"dir": "north"})   # dir must be an integer
+        assert result.outcome.kind == "schema_rejected"
+        assert runner.executed == before + 1
+        assert len(_rows(log)) == 1
+
+        # The backend's own door, for the rejection the SDK made before we saw it.
+        seen = runner.executed
+        runner.record_schema_rejection("walk", {"dir": 99}, "Input validation error")
+        assert runner.executed == seen, (
+            "the backend writes this row and then decides for itself; bumping the "
+            "counter here would cost the NEXT call its row")
+        assert len(_rows(log)) == 2
+    finally:
+        loop.stop(5)

@@ -147,6 +147,13 @@ class ToolRunner:
             with self._lock:
                 idx = self.tool_call_idx
                 self.tool_call_idx += 1
+                # D9. `executed` is not "a tool ran", it is "this runner has already
+                # written the row for the call the backend is about to see a result
+                # for". `llm/claude_sdk.py:_on_tool_result` reads exactly that, and a
+                # row written here without the counter moving made the backend conclude
+                # the SDK had rejected the input before any handler ran — so it wrote a
+                # SECOND row, `schema_rejected`, for the same `tool_use_id`.
+                self.executed += 1
                 self._log_row(
                     tool_call_idx=idx, tool_name=name, tool_input=args,
                     obs_before=None, report_before=self.last_report_text,
@@ -240,6 +247,13 @@ class ToolRunner:
 
     def _reject(self, name: str, args: dict[str, Any], text: str) -> ToolResult:
         self.record_schema_rejection(name, args, text)
+        # D9, the other half. This runner rejected the arguments itself, so the row
+        # exists and the backend must not write a second one. The counter is NOT bumped
+        # inside `record_schema_rejection`, because the backend calls that method for
+        # the case where no row exists at all — bumping it there would make the NEXT
+        # tool result skip its own row.
+        with self._lock:
+            self.executed += 1
         return ToolResult(ok=False, text=text, outcome=Outcome("schema_rejected", text))
 
     def record_schema_rejection(
