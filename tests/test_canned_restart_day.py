@@ -525,3 +525,74 @@ def test_a_day_nobody_restarted_is_phase_one_byte_for_byte(tmp_path, world):
     assert day_meta["seg"] == 0
     assert day_meta["resumed_from_tick"] is None
     assert day_meta["snapshots"] == 0 and day_meta["snapshot_errors"] == 0
+
+
+def test_the_pre_episode_baseline_is_not_a_gate_on_a_restart(tmp_path):
+    """D15, found by the second live B4 at the cost of a quarter of a day.
+
+    `judge.baseline` asserts three things about a day that has NOT STARTED: the gold is
+    all carried, nothing is banked, no box is open (`judge.py:74-82`). Every one of them
+    is false halfway through a day by design — the restart that found this came back to
+    a warrior holding 206 gold because it had looted 156 of it — so running the
+    assertion as a gate on the resume path fails every restart that had earned anything,
+    which is every restart worth making.
+
+    The fixture here says it in one number: `expected_gold` is raised above what the
+    pack actually holds, which is the same shape as a pack that has grown. The day must
+    still run, and the reading must still be recorded.
+    """
+    import dataclasses
+
+    from anima_agent.controller import day as day_mod
+    from anima_agent.controller.episode import WatchingLogger
+    from anima_agent.scenarios import mock_day
+    from anima_agent.tools.v1 import TOOLS_V1
+
+    ticks, killed_at = 40, 20
+    log = WatchingLogger(tmp_path / "mock_day-baseline")
+    log.meta({"scenario": "mock_day", "started_at": "2026-08-27T10:00:00"})
+    state = resume_mod.ResumeState(
+        run_id=log.run_id, seg=0, tick=killed_at, ticks_done=killed_at,
+        day_ticks=ticks, spent_usd=1.0, cost_cap_usd=10.0,
+        written_at="2026-08-27T10:04:00", tool_call_idx=7, wakes=2, turn_count=5,
+        goal_current="bank what I looted", session_id="session-before-the-kill")
+    resume_mod.write_resume(log.run_dir, state)
+
+    scenario = dataclasses.replace(
+        mock_day.scenario(day_ticks=ticks, ettins=1), tick_s=0.02,
+        # The pack holds less than this, exactly as a mid-day pack holds MORE than the
+        # morning's number. Either way `baseline` reports `passed=False`.
+        expected_gold=99_999)
+    run = day_mod.run(scenario, Scripted([[("look", {})]]), log=log,
+                      tools=TOOLS_V1, resume=state, seg=1)
+
+    assert run.result.stop != "fixture_failed", (
+        "a restart is asserted by restart_check, not by the pre-episode baseline")
+    assert run.result.tool_calls >= 1, "the model was actually called"
+    recorded = run.meta["baseline_at_restart"]
+    assert recorded["passed"] is False and "expected 99999" in recorded["reason"]
+    assert "not a gate on a restart" in recorded["note"]
+
+
+def test_the_baseline_is_still_a_gate_on_a_day_that_is_starting(tmp_path):
+    """The other half of D15, and the reason it is a branch and not a deletion.
+
+    A day with no `resume` is a day that has not started, and there `baseline` is
+    exactly right: a fixture that did not stage is not a model result, and PoC §10.1
+    requires it be recorded as `fixture_failed` rather than counted against anybody.
+    """
+    import dataclasses
+
+    from anima_agent.controller import day as day_mod
+    from anima_agent.controller.episode import WatchingLogger
+    from anima_agent.scenarios import mock_day
+    from anima_agent.tools.v1 import TOOLS_V1
+
+    log = WatchingLogger(tmp_path / "mock_day-fresh")
+    scenario = dataclasses.replace(
+        mock_day.scenario(day_ticks=40, ettins=1), tick_s=0.02, expected_gold=99_999)
+    run = day_mod.run(scenario, Scripted([[("look", {})]]), log=log, tools=TOOLS_V1)
+
+    assert run.result.stop == "fixture_failed"
+    assert run.result.tool_calls == 0, "the model is not called on a broken fixture"
+    assert "baseline_at_restart" not in run.meta

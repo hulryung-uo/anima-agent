@@ -1506,12 +1506,29 @@ def run(
         loop.wait_ready(STOP_TIMEOUT_S)
         snapshot = loop.snapshot()
         baseline = scenario.baseline(snapshot.obs)
+        if resume is not None and not baseline.passed:
+            # D15, found by the second live B4. `baseline` is the PRE-EPISODE assertion
+            # (`judge.py:74-82`): the gold is carried, nothing is banked, no box is
+            # open. Every one of those is false halfway through a day by design — this
+            # restart came back to a warrior holding 206 gold because it had looted 156
+            # of it — so running it as a GATE on the resume path fails every restart
+            # that had earned anything, which is every restart worth making.
+            #
+            # It is still COMPUTED, and it still goes in `meta.json`: what the pack held
+            # at the seam is a fact worth keeping. What asserts a restart is §8.2's
+            # `restart_check`, which is eight rows about continuity rather than three
+            # rows about a day that has not started.
+            meta["baseline_at_restart"] = {
+                "passed": baseline.passed, "carried": baseline.carried,
+                "banked": baseline.banked, "reason": baseline.reason,
+                "note": "not a gate on a restart (D15) — restart_check is",
+            }
         # D7's reading, taken before the model exists. §8.5 makes B6's D1 the control
         # for its own D2, and that is only true if the pocket started clean; the number
         # goes in the record so a reader can check the claim without having been there.
         from ..judge import leftovers as _leftovers
         meta["leftovers_at_start"] = _leftovers(snapshot.obs)
-        if not baseline.passed:
+        if not baseline.passed and resume is None:
             controller.close()
             return _finish_day(loop, controller, log, meta, started, body=body,
                                result=EpisodeResult(turns=0, tool_calls=0,
