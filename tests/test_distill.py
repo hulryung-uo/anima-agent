@@ -89,7 +89,7 @@ def meta(*, b1_passed: bool = True, judge2_read: bool = True,
 def run_dir(tmp_path):
     """A clean day: four calls, one turn, one wake, no reflexes."""
 
-    def build(*, calls=None, m=None, day=None, turns=None, reflex=None):
+    def build(*, calls=None, m=None, day=None, turns=None, reflex=None, memory=None):
         path = tmp_path / RUN_ID
         path.mkdir(parents=True, exist_ok=True)
         calls = calls if calls is not None else [
@@ -103,6 +103,7 @@ def run_dir(tmp_path):
               turns if turns is not None else [turn(1, [c["tool_call_idx"]
                                                         for c in calls])])
         write(path, "day.jsonl", day if day is not None else [wake_row(0, 812)])
+        write(path, "memory.jsonl", memory or [])
         # Removed rather than skipped when there is none: the fixture is called twice
         # in one test, and a `reflex.jsonl` left behind by the first call is exactly the
         # contamination the second call is asserting the absence of.
@@ -253,10 +254,24 @@ def test_reflex_active_comes_from_reflex_jsonl_and_from_nowhere_else(run_dir):
 
 
 def test_interrupted_by_names_the_reflex_that_cut_the_call_short(run_dir):
-    calls = [call(0, "attack", "interrupted", 0,
-                  text="interrupted by survive: hp 39/150, 3 hostiles within 6")]
+    """§9.2: an interrupted call is "the body moving first", not a bad decision.
+
+    The text is the harness's real one, byte for byte
+    (`body/protocols.interrupted_took_body`), and that is the point of this test: the
+    label was originally looking for "interrupted by ", a phrasing this project never
+    produces, so the column was null on every row of every day and nothing said so.
+    """
+    calls = [
+        call(0, "attack", "interrupted", 0,
+             text="interrupted: survive took the body — hp 39/150, 3 hostiles within 6"),
+        call(1, "walk_to", "interrupted", 0,
+             text="interrupted: stuck took the body — stuck — 62 ticks at (2586,407)"),
+        call(2, "loot", "done", 0, text="looted 191 gold from 0x4001F8D5"),
+        call(3, "attack", "killed", 466, text="killed: 0x00004BFA is dead"),
+    ]
     pairs = distill_mod.distill(run_dir(calls=calls))
-    assert pairs[0]["labels"]["interrupted_by"] == "survive"
+    assert [p["labels"]["interrupted_by"] for p in pairs] == [
+        "survive", "stuck", None, None]
 
 
 def test_after_restart_marks_the_rows_the_second_process_wrote(run_dir):
@@ -267,15 +282,44 @@ def test_after_restart_marks_the_rows_the_second_process_wrote(run_dir):
     assert [p["labels"]["after_restart"] for p in pairs] == [False, False, True, True]
 
 
-def test_memory_hit_reads_what_the_harness_put_in_the_message(run_dir):
-    """§9.2, and §7.4 rule 3's discipline applied to a label: what the harness WROTE
-    into the wake is a fact it recorded, and what a reader sees in a transcript is not."""
-    day = [wake_row(0, 812, reinjected=["lessons/two-at-once-took-me-to-39.md"])]
-    hit = distill_mod.distill(run_dir(day=day))
-    assert all(p["labels"]["memory_hit"] for p in hit)
+def test_memory_hit_counts_the_blocks_the_harness_rendered_and_not_the_models_calls(
+        run_dir):
+    """§9.2, and the distinction that made the first B6 pair answerable.
+
+    `memory.jsonl` has one `recall` op and three readers behind it, told apart by `why`:
+    the MODEL's tool call, the harness rendering `[you wrote]` (`topk:*`), and L3 reading
+    the store (`reflect`). `memory_hit` is the middle one only — "did a lesson reach this
+    message" — and counting all three together answered "did D2 call recall?" with "four
+    times" on a day the model had called it zero times.
+    """
+    memory = [
+        {"op": "recall", "why": "topk:opening", "hits": 3, "tick": 0},
+        {"op": "recall", "why": "reflect", "hits": 8, "tick": 400},
+        {"op": "recall", "why": "recall", "hits": 2, "tick": 500},
+        {"op": "recall", "why": "topk:corpse", "hits": 0, "tick": 700},
+    ]
+    hit = distill_mod.distill(run_dir(memory=memory))
+    assert all(p["labels"]["memory_hit"] for p in hit), "the opening carried three"
+
+    # A `topk` that found nothing is not a hit, and neither is the model's own call.
+    quiet = [{"op": "recall", "why": "topk:opening", "hits": 0, "tick": 0},
+             {"op": "recall", "why": "recall", "hits": 5, "tick": 500},
+             {"op": "recall", "why": "reflect", "hits": 8, "tick": 900}]
+    assert not any(p["labels"]["memory_hit"]
+                   for p in distill_mod.distill(run_dir(memory=quiet)))
 
     cold = distill_mod.distill(run_dir())
     assert not any(p["labels"]["memory_hit"] for p in cold)
+
+
+def test_reinjected_is_not_memory_hit(run_dir):
+    """`day.jsonl`'s `reinjected` is §6.4's post-compaction column, and it is empty on
+    every day this project has ever run — no live day has ever compacted. Reading it as
+    "memory reached the model" reports zero on days where memory reached the model
+    twice, which is what it did before this test existed."""
+    day = [wake_row(0, 812, reinjected=["goal", "identity", "lessons:3"])]
+    pairs = distill_mod.distill(run_dir(day=day))
+    assert not any(p["labels"]["memory_hit"] for p in pairs)
 
 
 def test_wiki_hit_looks_back_five_calls(run_dir):

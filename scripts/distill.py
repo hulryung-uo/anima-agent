@@ -144,29 +144,36 @@ def reflex_at(spans: list, ts: str | None) -> str | None:
 def memory_wakes(memory_rows: list[dict], day_rows: list[dict]) -> set[int]:
     """Which wakes carried a `[you wrote]` block (§9.2's `memory_hit`).
 
-    Read off `day.jsonl`'s `reinjected` and `memory.jsonl`'s `topk` ops rather than off
-    the message text, for the same reason §7.4 rule 3 forbids reading the model's
-    text: what the harness PUT in the message is a fact it wrote down, and what a
-    reader thinks they see in a transcript is not.
+    Off `memory.jsonl`'s own record of what the harness rendered, for the same reason
+    §7.4 rule 3 forbids reading the model's text: what the harness PUT in the message is
+    a fact it wrote down.
+
+    **The `why` field is what makes this answerable**, and getting it wrong is how the
+    first B6 pair reported "D2 called recall four times" about a day on which the model
+    called it zero times. One op, three readers: `why == "recall"` is the MODEL's tool
+    call, `why` starting `topk:` is the harness putting `[you wrote]` in a message
+    (§5.2), and `why == "reflect"` is L3 reading the store. Only the middle one is
+    `memory_hit`, and a `topk` that returned nothing is not a hit either.
+
+    `day.jsonl`'s `reinjected` is NOT this. That column is §6.4's post-compaction
+    reinjection and it is empty on every day that never compacted — which is every day
+    this project has ever run.
     """
     hit: set[int] = set()
-    for row in day_rows:
-        idx = row.get("wake_idx")
-        if not isinstance(idx, int):
-            continue
-        if any("lessons" in str(r) or "you wrote" in str(r)
-               for r in (row.get("reinjected") or ())):
-            hit.add(idx)
+    ticks = sorted((int(d.get("tick") or 0), int(d["wake_idx"])) for d in day_rows
+                   if isinstance(d.get("wake_idx"), int))
     for row in memory_rows:
-        if row.get("op") in ("recall", "topk") and int(row.get("hits") or 0) > 0:
-            # A `recall` belongs to the wake that was open when it ran; `memory.jsonl`
-            # carries the tick, and the wake rows carry theirs.
-            tick = int(row.get("tick") or 0)
-            candidates = [int(d["wake_idx"]) for d in day_rows
-                          if isinstance(d.get("wake_idx"), int)
-                          and int(d.get("tick") or 0) <= tick]
-            if candidates:
-                hit.add(max(candidates))
+        why = str(row.get("why") or "")
+        if not why.startswith("topk:") or int(row.get("hits") or 0) <= 0:
+            continue
+        if why == "topk:opening":
+            hit.add(0)
+            continue
+        # A wake row is written when the wake ENDS, so the block rendered at tick t
+        # belongs to the first wake whose row is at or after t.
+        tick = int(row.get("tick") or 0)
+        later = [idx for t, idx in ticks if t >= tick]
+        hit.add(later[0] if later else (ticks[-1][1] if ticks else 0))
     return hit
 
 
@@ -339,14 +346,27 @@ def _wake_line(wake: dict) -> str:
     return f"[woke] {wake.get('event')}{(' · ' + bits) if bits else ''}"
 
 
+#: What `body/protocols.interrupted_took_body` actually writes, measured off five live
+#: days: `interrupted: stuck took the body — stuck — 62 ticks at (2586,407)`. The label
+#: was looking for "interrupted by ", which appears in no result this project produces,
+#: so `interrupted_by` was null on every row of every day.
+_TOOK_THE_BODY = " took the body"
+
+
 def _interrupted_by(row: dict) -> str | None:
-    """Which reflex cut this call short — the harness's own word for it (§9.2)."""
+    """Which reflex cut this call short — the harness's own word for it (§9.2).
+
+    §9.2's table: an interrupted call is "not a bad decision, it is the body moving
+    first", and a trainer that could not tell the two apart would learn the wrong thing
+    from every bandage. The name is parsed out of the result text because that is where
+    the harness puts it, and the exact phrasing is asserted in `tests/test_distill.py`
+    so a change to the sentence fails there rather than silently emptying this column.
+    """
     text = (row.get("result_text") or "")
-    marker = "interrupted by "
-    if marker not in text:
+    if row.get("outcome_kind") != "interrupted" or _TOOK_THE_BODY not in text:
         return None
-    tail = text.split(marker, 1)[1]
-    return tail.split()[0].strip(".,:;") or None
+    head = text.split(_TOOK_THE_BODY, 1)[0]
+    return head.split()[-1].strip(".,:;—") or None if head.split() else None
 
 
 # --- §9.3's selector -------------------------------------------------------------------
