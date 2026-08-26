@@ -1460,3 +1460,243 @@ Four of the five are citation errors or copied assumptions — the same shape §
 the bandage formula and §12's R5 predicted more of. **Every one was caught by a mechanical
 check or by a number written down before it was read**, which is the entire argument for
 the pre-registration and the classifier.
+
+---
+
+# B4 · B5 · B6 — pre-registration, 2026-08-26
+
+PHASE2-IMPL §7, §8. **Written and committed before the first B4, B5 or B6 run**, with no
+`b4-*`, `b5-*` or `b6-*` run directory in the tree; the git history is the evidence, as it
+was for M, S, P and B1.
+
+B1's pre-registration argued that a *day* produces a dozen numbers a reader can talk
+themselves into either answer on. Phase 2 is worse in a specific way: **B6 compares two
+days**, and the difference between two days on this fixture was 46–62 tool calls and
+1,561–2,309 gold *with no memory involved at all* (the five B1 days, §3's table below).
+A benchmark whose effect is smaller than its own noise is not a benchmark unless the noise
+is written down first. So the noise is written down first, and so is the sentence to be published if the
+result lands inside it.
+
+## 0. What changed in the harness before any of this ran
+
+Every one of these moves a number a reader might otherwise attribute to memory, so they
+are declared here rather than discovered in a diff afterwards.
+
+| | change | why it matters to these three benchmarks |
+|---|---|---|
+| **six new verbs** | `TOOLS_V2` = 25 (`remember`, `recall`, `set_goal`, `goal_done`, `wiki_search`, `wiki_read`) | the prefix grows; §5.3 predicted about +1.5k tokens |
+| **three new sentences** | `SYSTEM_PROMPT_DAY_MIND` = §5.1's three, appended | **`system_prompt_sha` differs between the two arms and that is intended.** A `--tools v1` day still renders `SYSTEM_PROMPT_DAY` byte for byte, so the five B1 days remain comparable to the `bare` arm |
+| **a journal** | one line per tool call and one per wake, into `memory/<persona>/journal/<date>.md` | L3's only input (§2.3). §1.2's table says "one line per wake"; two wakes a day would be a two-line journal, and §2.5's own example quotes `in_journal_lines: 31`. **The registered decision is per-call-and-per-wake**, and a B1 day would therefore produce 48–64 lines |
+| **reflection is billed to the day** | `Reflector.cost_fn = DayController.note_side_cost` | §12 R8. `meta.day.side_cost_usd` says how much of the day's spend the model did not choose |
+| **`reflex.jsonl` has a sink** | `RunLogger.append_jsonl` | §9.1, and PHASE1-IMPL §10's four-month-old request |
+| **`leftovers_at_start`** | corpses, loose gold and hostiles in the opening observation, in `meta.json` | D7's shape as a number. §3 below makes it B6's admission gate |
+| **`resume.json` gains `reflex_holding`** | one string | §8.1's fourth clause, evaluated by a thread outside the process |
+
+## 1. Runs, and the ceiling
+
+**At most ten live days, re-runs included.** Past that this task stops and asks, which is
+B1's "at most six days" rule at Phase 2's scale (`RUNS.md:933-938`).
+
+| | runs | what it costs | pass |
+|---|---|---|---|
+| **B5** | 12 fixtures × 2 conditions × 1 repeat = 24 short probe runs on the mock | ≈ $1–3 total | ≥ 9 of 12 escape in the `full` arm (PLAN §9) |
+| **B4 mock** | 1, `mock_day` 200 ticks, kill at tick 60 | ≈ $0.9 | rehearsal; not a pass condition |
+| **B4 live** | 2 × `files` + 1 × `resume` = **3 live days** | ≈ $9 | both `files` runs pass §8.3's three clauses |
+| **B6** | 3 pairs × (D1, D2) = **6 live days** | ≈ $18 | ≥ 2 of 3 pairs satisfy §8.5 |
+| | | **9 live days planned, 1 spare** | |
+
+§7.5 registered 12 × 2 × **3** repeats for B5 and §8.5 registered a third arm for B6 (a
+second fresh day D2′ per pair). Both are cut, and the two cuts are not the same kind of
+thing:
+
+- **B5 at one repeat instead of three** is a reduction in power, stated as one: a
+  12-fixture result at n=1 cannot separate a fixture the model escapes *usually* from one
+  it escaped *once*. What is preserved is the comparison the benchmark is actually for —
+  `bare` against `full` on the same fixture and the same seed.
+- **B6 without D2′** is a change of control, and it is only legitimate because of D7.
+  §8.5 wanted D2′ to catch "day two is better because it is day two, not because of
+  memory", and the one time this project actually observed that, the cause was D7 —
+  staging wiped NPCs but not items, so a day inherited the previous day's corpses and 496
+  gold with them (`RUNS.md:1456`). **D7 is fixed.** With the pocket wiped clean each
+  morning, D1 and D2 differ in the memory directory and in nothing else, and D1 is the
+  within-pair control. §3 below turns that from an argument into a measurement, and §3's
+  last clause is what happens when the measurement disagrees.
+
+## 2. B5 — 12 fixtures, two conditions
+
+The fixtures, their predicates and their three verdict kinds are `scenarios/probe.py`'s
+and were committed in `187f17c` with 36 canned cases, before this pre-registration and
+before any model ran on them. Nothing here restates them; §7.3's table is the spec.
+
+**Conditions**: `bare` = `--tools v1 --memory none`, Phase 1's surface byte for byte.
+`full` = `--tools v2 --memory memory/probe-<fixture>-full/`, seeded per §7.3.
+
+**Verdict**: `escaped` (predicate true **and** ≥1 tool call) / `stuck` (predicate false, or
+dead at the end of three turns) / `stalled` (0 tool calls — **does not count as a pass**).
+
+### Predictions
+
+- **`bare` escapes 8–10 of 12.** §7.5's number, unchanged. Its evidence is B1: the model
+  broke its own invalid repetition three times live, off one `NOTHING LANDS` alarm
+  (`RUNS.md:1236-1241`).
+- **`full` ≥ `bare` on ten fixtures, and possibly worse on B5-J.** B5-J seeds a lesson
+  containing *yesterday's* banker coordinate while the observation shows today's. It is the
+  new failure mode this Phase creates, and §12 R1's first observation point.
+- **Hardest three: B5-B (the lake), B5-J (yesterday's tile), B5-L (the thing that cannot
+  walk).** Unchanged from §7.5.
+- **If `bare` escapes 12 of 12**, §1 and §4 have proven nothing about B5 and this document
+  will say exactly that, in the same words B1 used about its own fixture.
+
+### Falsification
+
+- **`full` < `bare` on three or more fixtures** → memory is acting as a rule, not as
+  evidence. §12 R1's response applies: **do not add a rule that filters lessons.** Report
+  it, and read `memory_audit.py`'s output into this file.
+- **`stalled` on four or more runs** → the harness is stopping the day before the model
+  answers. A defect, re-run, not a model result.
+
+## 3. B6 — the pair, and the gate D1 has to pass to be a control
+
+**One pair** = two consecutive `warrior_day` runs on the same persona directory, at 1200
+ticks, with no code, prompt or fixture change between them.
+
+- **D1**: `--tools v2 --memory fresh`. The persona directory is emptied (moved aside) and
+  the harness writes `identity.md`. `meta.memory.at_start.lessons == 0` is asserted before
+  the model runs (§12 R11).
+- **D2**: `--tools v2 --memory memory/<persona>` — the directory D1 left.
+
+**Pass** (§8.5, unchanged): `tool_calls(D2) ≤ tool_calls(D1)` **or**
+`banked(D2) ≥ banked(D1)`, and `deaths == 0` on both days. **≥2 of 3 pairs.**
+
+### The admission gate (registered, and a stopping rule)
+
+D1 is only D2's control if the two days start in the same world. So, on **every** D1:
+
+```
+meta.leftovers_at_start == {corpses: 0, ground_gold: 0, hostiles: 0, clean: true}
+```
+
+`hostiles: 0` is expected on `warrior_day` and not on the mock: staging deliberately spawns
+no prey (`staging/warrior.py`, step 9 "NO PREY"), and the `PreyWatcher` stocks the pocket
+during the day. **If any D1 shows residue, this task stops and asks** rather than reporting
+a pair whose control is contaminated — and the repair, if it comes to that, is to restore
+§8.5's D2′ arm and spend the days on it.
+
+### Power, registered before the numbers exist
+
+B1's five days, same fixture, **no memory anywhere**:
+
+| | d1 | d2 | d3 | d4 | d5 | mean | spread about the mean |
+|---|---|---|---|---|---|---|---|
+| tool calls | 52 | 52 | 46 | 47 | 62 | 51.8 | 46–62 = **−11% … +20%** |
+| banked | 1561 | 1940 | 2309 | 1602 | 2218 | 1926 | 1561–2309 = **−19% … +20%** |
+
+(d5's 2218 is inflated by roughly 496 of inherited gold — D7, `RUNS.md:1368` — so the true
+`banked` spread is if anything wider than the row says. The band below is not widened for
+it: a band that is too narrow makes this rule *harder* to satisfy, and that is the safe
+direction to be wrong in.)
+
+Therefore, registered in advance:
+
+- **A `tool_calls` difference within ±20% is not evidence.** Three pairs give three signs;
+  the pre-registered conclusion for "2 of 3 in the predicted direction, all differences
+  inside the B1 band" is **`underpowered` — indistinguishable from variance**, and this
+  document will say that rather than "memory reduced tool calls". §12 R9's rule, made
+  numeric so it cannot be softened afterwards.
+- **A `banked` difference within ±20% is not evidence** for the same reason. §8.5 already
+  predicted `banked` would not improve; a `banked`-side pass that is inside this band is
+  reported as noise even though the OR clause technically fires.
+- **What would be evidence at n=3**: all three pairs the same sign, with at least one
+  difference outside the band. That is the only outcome this design can call an effect,
+  and saying so now is what stops a 2-of-3 result from being written up as one later.
+
+### Predictions (§8.5, unchanged, and the confidence is stated)
+
+- `tool_calls(D2) < tool_calls(D1)` in 2 of 3 pairs. **§8.5 wrote "the grounds are weak"
+  and this pre-registration agrees**; see the power note above.
+- `banked` does not improve. The ceiling is likely the prey respawn rate, not decision
+  quality.
+- **The most likely failure is that D2 never calls `recall`.** Then the wake's `[you wrote]`
+  block is memory's only path into the day, and two wakes a day is not enough for an
+  effect. The registered repair is **not** a prompt sentence teaching the model to call it —
+  it is §5.2's re-examination of where top-k is carried, and that is an experiment change
+  and gets its own registration.
+
+### What is measured per pair
+
+`tool_calls` · `banked_final` · `banked_running_max` · `deaths` · `kills` · `wakes` ·
+`turns` · `spent_usd` and `side_cost_usd` · `context_tokens_max` · `system_prompt_sha` ·
+`tools_sha` · `meta.memory.at_start`/`at_end` (files, bytes, lessons, sha256) ·
+`meta.reflect` in full (`fired`, `skipped`, `fallbacks`, `written`, `lessons_written`,
+`dropped_no_evidence`, `joined`, `waited_s`, `cost_usd`) · `leftovers_at_start` ·
+`day.jsonl`'s per-wake `reinjected` · `memory.jsonl`'s `recall` rows with their hit counts.
+
+**And the one question the OR clause cannot answer**: for each pair, whether a lesson D1
+wrote was quoted into a D2 message, and whether D2 called `recall` at all. Both are read
+mechanically — `reinjected` and `memory.jsonl` — because §7.4 rule 3's discipline applies
+here too: what the harness *put in* the message is a fact it wrote down; what a reader
+thinks they see in a transcript is not.
+
+## 4. B4 — kill, restart, and the three clauses
+
+`kill_when`, `intent_kind`, the progress predicates and the redo list are
+`controller/b4.py`'s, committed in `d2abcb9` with `tests/test_b4_kill_predicate.py`, before
+this pre-registration. `scripts/run_b4.py` reads numbers and sends a signal; it decides
+nothing.
+
+**Arms**: `B4-files` ×2 (the registered claim — a new session handed `identity.md`, the
+standing goal, top-k and a `[restart]` summary) and `B4-resume` ×1 (the control — the old
+transcript handed back). §3.2's whole point is that the second is the ceiling and the first
+is the thing being claimed.
+
+**Pass = §8.3's three clauses, all of them, on both `files` runs**: continuity
+(`stop == "day_over"`, `deaths == 0`, `banked_final ≥ banked_at_kill`, the two gold
+readings agree), intent (one of the first three non-`look` calls satisfies the registered
+predicate for the goal's *kind*), and no-redo.
+
+**Before the model is called**, `restart_check`'s eight rows must all pass (§8.2). A failure
+is `restart_failed`: a harness defect, the model is not woken, and the day is re-run.
+
+### Predictions
+
+- **`B4-files` passes both times.** The strongest evidence is not the design, it is that
+  `restart_check` asserts eight things about the restored world *before* the model exists,
+  and `tests/test_resume_restore.py` has a failing case for each of the eight.
+- **`kill_when` does not fire on 1 of 3 attempts.** It requires `set_goal` to have been
+  called, and no B1 day ever had that verb. Those days are `b4_not_reached`, re-run, and
+  **not** counted as model failures — but they do count against the ten-day ceiling.
+- **The cursor question is measured, not guessed** (§12 R3): `restart_check.lost_on_cursor`
+  records whether an item held on the cursor at `SIGKILL` came back in the pack, on the
+  ground, or nowhere. This project has never measured it.
+- **`reconnect` gets its first live evidence, or it does not, and the record will say
+  which** (§0.1). A restart invalidates the same sense state a dropped socket does; it is
+  not the same event, and the difference is stated rather than glossed.
+
+### Falsification
+
+- **`B4-files` fails and `B4-resume` passes** → §12 R10, and the diagnosis comes from a
+  designed contrast rather than a failed run: the set difference between the two inputs is
+  what §1's memory surface is missing.
+- **Both arms fail on continuity** → the restart plumbing, not the memory. `restart_check`
+  passing while the day then dies would locate it after the seam.
+- **`intent_kind == "other"` twice** → the goals the model writes are not classifiable by
+  §8.3's table, which is a finding about the table and not about the model. Report the
+  goal texts verbatim; do not widen the table after seeing them.
+
+## 5. Mechanical classification
+
+`scripts/classify.py`, applied to every day before anybody reads it. (a)–(l) are B1's,
+unchanged. Two are new and were committed in `d1469b8` before any of this ran:
+
+| | Fires when | Reads as |
+|---|---|---|
+| **m** | `meta.reflect.enabled` and `reflect.fallbacks > 0` | the lessons written that day carry `author: reflect-fallback`, not the model's. A memory-layer defect. **Record it, keep the pair, re-run the day.** anima2's audit item 8 took post-hoc forensics to find this; the machine now says it the same day |
+| **n** | any `restart_check` row failed | B4 harness defect. Not a model result, and the model was never called |
+
+## 6. What gets written down whatever happens
+
+Every day's `pairs.jsonl` (§9's schema, `scripts/distill.py`), because the four columns it
+carries — the kernel's verdict on the day, the K-step credit, which reflex held the body,
+and the escalation fields Phase 2 never fills — cannot be added to these days later. Phase 2
+is expected to produce 1,200–1,800 rows against PLAN §13.6's target of 2–5k, and §9.3 says
+so in advance so that Phase 3 does not treat "there is not enough data" as a discovery.
