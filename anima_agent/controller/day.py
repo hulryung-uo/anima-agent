@@ -199,9 +199,20 @@ class DayController:
         idle_wake_ticks: int = IDLE_WAKE_TICKS,
         cost_cap_usd: float = COST_CAP_USD,
         grace_ticks: int = DAY_GRACE_TICKS,
+        memory: Any = None,
     ) -> None:
         self.loop = loop
         self.goal = goal
+        #: PHASE2-IMPL §5.2. A `memory.MemoryStore`, or `None` for a day that keeps
+        #: nothing — B6's control arm and every Phase 1 regression run (§0.2), which is
+        #: why `None` has to leave `opening()` and `render_wake()` byte for byte what
+        #: they were. The controller calls exactly two methods on it and knows nothing
+        #: else about it: what goes in the message is memory's decision, including how
+        #: much of it fits (§5.2's 1,200 and 400 characters are enforced there, not
+        #: here). A day that fails to read its own memory still runs — the block is
+        #: dropped and the day is noted as having had none, because the alternative is
+        #: a benchmark that dies on a directory permission.
+        self.memory = memory
         self.judge = judge
         self.log = log
         self.board = board if board is not None else WatcherBoard()
@@ -232,6 +243,10 @@ class DayController:
         self.wakes = 0
         self.events_stale = 0
         self.stop_reason: str | None = None
+        #: How many times `self.memory` raised while rendering a block. Counted rather
+        #: than logged at the model: §2.5 asks whether memory REACHED the prompt, and
+        #: "it threw four times" is that answer in the one place `meta.json` can read.
+        self.memory_errors = 0
 
         # --- what `_observe` has to remember between two ticks ----------------------
         self._dmg_cursor: tuple[int, int] = (-1, -1)
@@ -460,8 +475,18 @@ class DayController:
         return self.report_fn(self.loop.snapshot())
 
     def opening(self) -> str:
-        """The day's first message: the goal, and one report to read it against."""
-        return f"{self.goal}\n\n{self.report()}" if self.goal else self.report()
+        """The day's first message: the goal, and one report to read it against.
+
+        With a memory, §5.2's opening block goes ABOVE the goal: who you are, the
+        sentence you were in the middle of, and the three things you wrote that this
+        goal reminds you of. Above rather than below because the goal is what the day
+        is judged on and the last thing before the report should be the thing the
+        model is about to act on — and because a reader of the transcript needs "here
+        is what came with you from yesterday" to end before "here is today".
+        """
+        block = self._memory_block("opening_block", self.goal)
+        parts = [p for p in (block, self.goal, self.report()) if p]
+        return "\n\n".join(parts)
 
     @property
     def idle_ticks(self) -> int:
@@ -567,8 +592,35 @@ class DayController:
         parts = [head]
         if reinject_goal and self.goal:
             parts.append(f"(your goal, again: {self.goal})")
+        # §5.2: under the line that says what happened, above the report. Under,
+        # because what you wrote is about the event and the event has to be read
+        # first; above the report, because the report is the world and `[you wrote]`
+        # is not — §5.2's whole argument for keeping it OUT of the report is that the
+        # model must never have to work out which of the two it is reading.
+        block = self._memory_block("wake_block", event)
+        if block:
+            parts.append(block)
         parts.append(self.report())
         return "\n".join(parts)
+
+    def _memory_block(self, method: str, argument: Any) -> str:
+        """`opening_block(goal)` / `wake_block(event)` off `self.memory`, or `""`.
+
+        Duck-typed and swallowing: this module names two methods and imports nothing
+        from `memory/`, so P2-D adding reflection behind the same store changes
+        nothing here, and a store that raises costs the day one block rather than the
+        day itself (the same rule `_run_board` follows for a watcher that throws).
+        """
+        if self.memory is None:
+            return ""
+        fn = getattr(self.memory, method, None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn(argument) or "")
+        except Exception:  # noqa: BLE001 - a memory that throws must not end a day
+            self.memory_errors += 1
+            return ""
 
     # --- what a wake cost (§2.7, §5, §8.3) -----------------------------------------
 

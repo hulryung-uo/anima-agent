@@ -433,6 +433,66 @@ def test_a_report_in_the_middle_of_a_fight_stays_inside_the_character_budget():
         f"report is {len(text)} chars, budget is {MAX_COMBAT_REPORT_CHARS}\n{text}")
 
 
+# --- Phase 2: what the report must NOT gain (PHASE2-IMPL §5.2) ----------------------
+
+
+def test_the_report_never_renders_a_memory():
+    """§5.2's decision, locked here because a snapshot cannot lock an ABSENCE.
+
+    Phase 2 gives the model a memory and there is an obvious place to put a recalled
+    lesson: the block it already reads after every tool call. §5.2 refuses, on two
+    grounds that this assertion holds down together.
+
+    The principle: every line of this report is an OBSERVATION — `[you]`, `[threats]`,
+    `[corpses]`, and even `[reflexes]`, which is "your own body did this without you".
+    A recalled lesson is not an observation, and a model that cannot tell what it saw
+    from what it remembered is one step from the hallucinated progress PLAN §3.1-3
+    exists to prevent.
+
+    The arithmetic: a report rides on EVERY tool result (`tools/runner.py:216-221`).
+    B1's days ran 46-62 tool calls, so a memory here is the same three lessons read
+    fifty times, inside the 4,500-character budget the test below defends.
+
+    So `[you wrote]` is rendered by `report.render_you_wrote` and called by the day
+    controller for the opening and for a wake — twice a day, about one event — and
+    never by `_Render`. `tests/test_canned_memory_day.py` owns the other half of this:
+    that it does appear where it is supposed to.
+    """
+    from anima_agent.obs.report import render_you_wrote
+
+    board = WatcherBoard()
+    _body, sensed = sensed_fight(ettins=3, kills=2, ticks=12)
+    text = render(sensed.snapshot(), watchers=board,
+                  day=DayStatus(tick=412, day_ticks=1200, kills=2, banked=143))
+    assert "[you wrote]" not in text
+    assert "lessons/" not in text
+    # And the renderer that WOULD have produced it exists and is not wired in — the
+    # difference between "we decided not to" and "we never built it" (§13's discipline).
+    assert render_you_wrote(["a lesson — lessons/a-lesson.md"]).startswith("[you wrote]")
+
+
+def test_the_memory_renderer_drops_whole_lines_and_never_half_of_one():
+    """§5.2's 400/1,200-character budgets. Half a lesson is a lesson that lies (§1.3)."""
+    from anima_agent.obs.report import render_you_wrote
+
+    lines = [f"lesson number {i} about ettins and the road north — lessons/l{i}.md"
+             for i in range(6)]
+    block = render_you_wrote(lines, budget=200)
+    assert len(block) <= 200
+    for line in block.splitlines():
+        assert line.rstrip().endswith(".md") or "lesson number" in line
+    assert "…" not in block
+
+
+def test_the_memory_renderer_says_nothing_when_there_is_nothing():
+    """An empty block is `""` and not a heading — §5.2's wake carries top-k only when
+    the set changed, and an empty `[you wrote]` would be a line saying so."""
+    from anima_agent.obs.report import render_you_wrote
+
+    assert render_you_wrote([]) == ""
+    assert render_you_wrote(["", "   "]) == ""
+
+
 def _section(text: str, head: str) -> list[str]:
     """The heading line plus its indented body — one section of the report."""
     lines = text.splitlines()

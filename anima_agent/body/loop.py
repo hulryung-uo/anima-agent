@@ -58,6 +58,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import hashlib
+import json
 import queue
 import threading
 import time
@@ -94,6 +96,19 @@ EVENT_QUEUE_MAX = 256
 #: How many reflex episodes `[reflexes] recent:` can quote (§6).
 REFLEX_HISTORY_MAX = 3
 
+#: How many characters of the `obs_digest` a `reflex.jsonl` row carries (PHASE2-IMPL
+#: §9.1). Twelve hex characters of a sha256 is a collision every few billion rows and
+#: a line a person can still read next to a tool call's own.
+OBS_DIGEST_CHARS = 12
+
+#: The activity attributes a `reflex.jsonl` row may quote as `args`. A whitelist and
+#: not "everything simple": an activity carries its own bookkeeping (`_steps`, tick
+#: budgets, cursors) and a row that changed shape when a reflex gained a counter would
+#: make PHASE1-IMPL §10's replay non-deterministic for a reason that has nothing to do
+#: with the body.
+REFLEX_ARG_KEYS = ("x", "y", "reach", "serial", "target", "container", "graphic",
+                   "amount", "seconds", "direction", "steps", "button", "gump")
+
 
 @dataclass(frozen=True)
 class Event:
@@ -129,6 +144,31 @@ def _is_reflex(candidate: Any) -> bool:
     """
     return all(callable(getattr(candidate, attr, None))
                for attr in ("check", "make_activity", "released"))
+
+
+def _activity_args(activity: Any) -> dict:
+    """`REFLEX_ARG_KEYS` off an activity, as JSON-able scalars (§9.1).
+
+    An activity that supplies its own `log_args()` wins — a reflex's activity knows
+    which of its fields is the argument and which is a cursor, and this whitelist is
+    only the answer for the ones that do not say.
+    """
+    if activity is None:
+        return {}
+    said = getattr(activity, "log_args", None)
+    if callable(said):
+        try:
+            return {str(k): v for k, v in dict(said()).items()}
+        except Exception:  # pragma: no cover - a broken hook is not a failed row
+            return {}
+    out: dict[str, Any] = {}
+    for key in REFLEX_ARG_KEYS:
+        if not hasattr(activity, key):
+            continue
+        value = getattr(activity, key)
+        if isinstance(value, (bool, int, float, str)) or value is None:
+            out[key] = value
+    return out
 
 
 def _doing(reflex: Any) -> str:
@@ -199,6 +239,16 @@ class BodyLoop(threading.Thread):
         #: (§6) and §8.3 wants per-reflex totals for a day of twelve hundred ticks.
         #: One is what the model reads; the other is what the record keeps.
         self.reflex_totals: dict[str, dict[str, int]] = {}
+        #: PHASE2-IMPL §9.1: `f(row) -> None`, and every reflex ACTION goes through it.
+        #: PHASE1-IMPL §10 asked for this file — "a replay is only deterministic if the
+        #: reflexes' actions are recorded too" — and Phase 1 shipped without it (§13 C4),
+        #: which is why `pairs.jsonl` cannot otherwise tell hp jumping 39 -> 118 because
+        #: the model bandaged from hp jumping because `SurviveReflex` did. Off by
+        #: default and set by whoever owns the run directory; a sink that throws is
+        #: swallowed and counted, because a logger must not end a day.
+        self.reflex_log: Any = None
+        self.reflex_rows = 0
+        self.reflex_log_errors = 0
         #: A `submit` made while a reflex holds the body: it waits here rather than
         #: being refused, and `_waited` counts it against its own deadline.
         self._pending: Activity | None = None
@@ -496,6 +546,61 @@ class BodyLoop(threading.Thread):
                 return reflex, reason
         return None
 
+    # --- what the code did, as opposed to what the model did (§9.1) --------------
+
+    def _note_reflex(self, reflex: Any, action: str, activity: Any = None,
+                     **extra: Any) -> None:
+        """One `reflex.jsonl` row: `{tick, reflex, phase, action, args, obs_digest}`.
+
+        Three actions are written and each answers a different question a replay asks.
+        `took`/`released` bound the interval the body was not the model's — which is
+        the `reflex_active` label §9.2 needs and the only thing that can explain a hp
+        jump the transcript has no tool call for. Between them, one row per ACTIVITY
+        the reflex starts: that is the reflex's action, in the same unit a tool call is
+        recorded in, so the two files interleave by tick without either being rescaled.
+
+        Not one row per step. A reflex holds the body for hundreds of ticks and steps
+        an activity on every one of them; a file of those would be a tick log wearing a
+        reflex's name, and the fact worth keeping is that it walked, not that walking
+        took 84 observations.
+        """
+        sink = self.reflex_log
+        if sink is None:
+            return
+        row = {
+            "tick": self.ticks,
+            "reflex": str(getattr(reflex, "name", "reflex")),
+            "phase": _doing(reflex),
+            "action": action,
+            "args": _activity_args(activity),
+            "obs_digest": self._obs_digest(),
+        }
+        row.update(extra)
+        try:
+            sink(row)
+            self.reflex_rows += 1
+        except Exception:  # noqa: BLE001 - see the attribute's comment
+            self.reflex_log_errors += 1
+
+    def _obs_digest(self) -> str:
+        """`sha256` of the whitelisted observation, first `OBS_DIGEST_CHARS` (§9.1).
+
+        The SAME whitelist `tool_calls.jsonl` records as `obs_before`
+        (`obs/report.whitelisted_obs`), so a replay can check that the world a reflex
+        acted on is the world the row before it recorded — and an empty string when
+        there is no observation, because a digest of nothing that looked like a digest
+        would be the worst possible thing in this file.
+        """
+        obs = getattr(getattr(self.sensed, "snapshot", lambda: None)(), "obs", None)
+        if obs is None:
+            return ""
+        from ..obs.report import whitelisted_obs
+        try:
+            blob = json.dumps(whitelisted_obs(obs), default=str, sort_keys=True)
+        except Exception:  # pragma: no cover - defensive
+            return ""
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:OBS_DIGEST_CHARS]
+
     def _take_reflex(self, reflex: Any, reason: str) -> None:
         """Hand the body over — and end the model's activity as `interrupted` (rule 1)."""
         with self._lock:
@@ -509,6 +614,7 @@ class BodyLoop(threading.Thread):
             self._resolve(Outcome("interrupted",
                                   interrupted_took_body(reflex.name, reason)))
         self.sensed.actor = reflex.name
+        self._note_reflex(reflex, "took", None, reason=reason)
         self.publish("reflex_taken", {"reflex": reflex.name, "reason": reason})
 
     def _release_reflex(self, note: str) -> None:
@@ -538,6 +644,8 @@ class BodyLoop(threading.Thread):
         total = self.reflex_totals.setdefault(reflex.name, {"fired": 0, "ticks": 0})
         total["fired"] += 1
         total["ticks"] += max(0, self.ticks - since)
+        self._note_reflex(reflex, "released", None, reason=reason, note=detail,
+                          held_ticks=max(0, self.ticks - since))
         self.publish("reflex_released", {
             "reflex": reflex.name, "reason": reason, "note": detail,
             "held_ticks": max(0, self.ticks - since)})
@@ -568,6 +676,8 @@ class BodyLoop(threading.Thread):
                 self._reflex_activity = activity
                 self._reflex_started = False
                 self._reflex_steps = 0
+            self._note_reflex(reflex, str(getattr(activity, "name", "activity")),
+                              activity)
         if not self._reflex_started:
             self._reflex_started = True
             activity.start(self.sensed)

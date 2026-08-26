@@ -119,6 +119,55 @@ def whitelisted_obs(obs: Any) -> dict:
     return {key: getattr(obs, key) for key in OBS_KEYS if hasattr(obs, key)}
 
 
+#: `[you wrote]`'s tag, and the width every continuation line is indented to. §5.2
+#: chose the words: not `[memory]`, because the one thing the model has to see at a
+#: glance is that the AUTHOR of these lines is itself.
+YOU_WROTE_TAG = "[you wrote]"
+YOU_WROTE_INDENT = " " * (len(YOU_WROTE_TAG) + 1)
+
+
+def render_you_wrote(lines: Any, *, budget: int | None = None) -> str:
+    """The one block in this module that the situation report never contains (§5.2).
+
+    It lives here because this is where the model's text is FORMATTED and a second
+    renderer somewhere else would drift from the report's own two-column indent — and
+    it is not called by `_Render` because of §5.2's central decision:
+
+        Every line of the report is an OBSERVATION. `[you]`, `[threats]`, `[corpses]`,
+        even `[reflexes]` — each is "this is what your body is in the middle of".
+        A recalled lesson is not an observation, and a model that cannot tell what it
+        SAW from what it REMEMBERED is one step from the hallucinated progress
+        PLAN §3.1-3 exists to prevent.
+
+    There is a cost argument underneath the principle and it is just as hard: a report
+    rides on every tool result (`tools/runner.py:216-221`), so a memory in the report
+    is the same three lessons read fifty times in a day. The wake is the opposite —
+    twice a day, about one event, already the place that says "attend to this".
+
+    So the day controller calls this for the opening and for a wake, and
+    `tests/test_report_v2.py` asserts the string `[you wrote]` never appears in a
+    rendered report. `lines` are ready-made `text — path` strings (`memory.Hit.line`);
+    `budget` caps the block in characters and drops whole lines, never half of one.
+    """
+    rows = [str(line).strip() for line in (lines or []) if str(line).strip()]
+    if not rows:
+        return ""
+    out: list[str] = []
+    used = 0
+    for i, row in enumerate(rows):
+        text, sep, path = row.rpartition(" — ")
+        if not sep:
+            text, path = row, ""
+        head = f"{YOU_WROTE_TAG} {text}" if i == 0 else f"{YOU_WROTE_INDENT}{text}"
+        block = [head] + ([f"{YOU_WROTE_INDENT}— {path}"] if path else [])
+        cost = sum(len(line) + 1 for line in block)
+        if budget is not None and used + cost > budget and out:
+            break
+        out += block
+        used += cost
+    return "\n".join(out)
+
+
 @dataclass(frozen=True)
 class ReflexView:
     """One reflex, as `[reflexes]` needs it — the shape P1-B and P1-D agreed on (§11).
