@@ -774,3 +774,60 @@ def test_an_event_the_model_learns_about_three_minutes_late_is_not_a_wake(hand):
     assert wake.kind == "corpse", "the stale hit was not what woke anybody"
     assert controller.events_stale == 1
     assert controller.meta()["events_stale"] == 1
+
+
+def test_the_day_learns_its_session_id_from_the_first_message_that_names_one():
+    """D20, and the reason it cost a live day to find.
+
+    §3.2's control arm resumes from the `session_id` in `resume.json`, and §8.1's kill
+    predicate fires inside the model's FIRST response — B1 measured its first wake at
+    tick ~750-1000, five days running. So an id recorded once per response is an id the
+    control arm never sees, and `--arm resume` refused every live attempt with "the
+    killed process never reached a wake".
+
+    Both message kinds are asserted because the first fix read the wrong one:
+    `SystemMessage` has exactly two fields, `subtype` and `data`, so
+    `getattr(message, "session_id", None)` on it is always `None` and the id is in the
+    payload. `AssistantMessage` carries one directly.
+    """
+    from anima_agent.llm import claude_sdk as sdk
+
+    class Day:
+        def __init__(self):
+            self.seen = []
+
+        def note_session(self, session_id, transcript_path=None):
+            self.seen.append(session_id)
+
+    state = sdk._EpisodeState.__new__(sdk._EpisodeState)  # noqa: SLF001
+    state.session_id = None
+    state._published_session = None  # noqa: SLF001
+    state.transcript_path = None
+
+    day = Day()
+    state.publish_session(day)
+    assert day.seen == [], "nothing to publish before a message names one"
+
+    state.session_id = "sess-from-init"
+    state.publish_session(day)
+    state.publish_session(day)
+    assert day.seen == ["sess-from-init"], "published once, not once per message"
+
+    state.session_id = "sess-after-a-fork"
+    state.publish_session(day)
+    assert day.seen == ["sess-from-init", "sess-after-a-fork"]
+
+
+def test_a_system_message_keeps_its_session_id_in_the_payload():
+    """The half of D20 that was got wrong first. Asserted against the SDK's own type."""
+    import dataclasses
+
+    from claude_agent_sdk import AssistantMessage, SystemMessage
+
+    system = {f.name for f in dataclasses.fields(SystemMessage)}
+    assistant = {f.name for f in dataclasses.fields(AssistantMessage)}
+    assert "session_id" not in system, (
+        "if this ever gains the attribute, the payload read below is still correct, "
+        "but the comment in claude_sdk.py explaining why it exists is not")
+    assert system == {"subtype", "data"}
+    assert "session_id" in assistant

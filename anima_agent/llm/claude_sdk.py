@@ -802,8 +802,14 @@ class _EpisodeState:
             #
             # This records a fact earlier. It does not change what the model is sent,
             # what the day does, or when anything is billed.
-            self.session_id = getattr(message, "session_id", None) or self.session_id
-            self._check_init(message.data or {})
+            # `SystemMessage` has two fields, `subtype` and `data` — no `session_id`
+            # attribute — so the id lives in the payload. `AssistantMessage` carries one
+            # directly (`_on_assistant` below reads it), and between the two the day
+            # learns which session it is on the first message of the run rather than on
+            # the last message of the first response.
+            data = message.data or {}
+            self.session_id = data.get("session_id") or self.session_id
+            self._check_init(data)
             return
 
         if isinstance(message, AssistantMessage):
@@ -876,6 +882,10 @@ class _EpisodeState:
             raise _Misconfigured(self.misconfigured_reason)
 
     def _on_assistant(self, message: Any, TextBlock, ThinkingBlock, ToolUseBlock) -> None:
+        # D20. Every assistant message names its session; the `init` system message
+        # names it too, in its payload. Reading both is belt and braces for the one
+        # fact §3.2's control arm cannot do without.
+        self.session_id = getattr(message, "session_id", None) or self.session_id
         mid = message.message_id
         if self.current is None or self.current.message_id != mid:
             self.flush_turn()
