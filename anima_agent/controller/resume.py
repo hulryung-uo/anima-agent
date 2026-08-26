@@ -573,6 +573,7 @@ def restart_check(
     orphan_pids_alive: Any = (),
     bridge_log_text: str = "",
     map_loaded_marker: str = "map data loaded",
+    expect_bridge: bool = True,
     pack_serials: Any = (),
     ground_serials: Any = (),
 ) -> dict:
@@ -643,8 +644,17 @@ def restart_check(
     rows["orphans"] = _row(not alive, f"still alive: {alive}" if alive
                            else "no pre-restart bridge is alive")
 
-    rows["bridge"] = _row(map_loaded_marker in (bridge_log_text or ""),
-                          f"{map_loaded_marker!r} in the restart's own bridge log")
+    # D12. `expect_bridge=False` is the mock, which has no bridge at all: `mock_day`
+    # rebuilds its world in-process and `restage_warrior` is never called, so there is
+    # no restart bridge log for the marker to be in. Recorded as `n/a` and PASSED,
+    # because a row that fails on every mock rehearsal is a row nobody reads by the
+    # third time — and §8.2 declares a failure here a harness defect that stops the day
+    # before the model runs. Found by the first mock B4.
+    if not expect_bridge:
+        rows["bridge"] = _row(True, "n/a — this scenario has no bridge")
+    else:
+        rows["bridge"] = _row(map_loaded_marker in (bridge_log_text or ""),
+                              f"{map_loaded_marker!r} in the restart's own bridge log")
 
     out: dict[str, Any] = {"checks": rows,
                            "passed": all(r["ok"] for r in rows.values()),

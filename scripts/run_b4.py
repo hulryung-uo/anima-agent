@@ -501,7 +501,20 @@ def main(argv: list[str] | None = None) -> int:
         resume_mod.read_resume(run_dir).context_tokens)
     time.sleep(args.restart_gap_s)
 
-    second = spawn([*day_flags(args), "--resume", str(run_dir), "--arm", args.arm])
+    # D11: the restart reads the memory the first process left — it does not start a
+    # fresh one. `--memory fresh` on this side would delete `goals.md`, which is the one
+    # file B4-files is about. The persona comes from the killed day's own `meta.json`
+    # rather than from the flags, so the two processes cannot be pointed at two
+    # different directories by a typo.
+    prior_meta = json.loads((run_dir / "meta.json").read_text())
+    carried = ((prior_meta.get("memory") or {}).get("persona")
+               or (prior_meta.get("memory") or {}).get("home"))
+    restart_args = argparse.Namespace(**vars(args))
+    if carried:
+        restart_args.memory = carried
+    print(f"restart carries memory: {restart_args.memory}", flush=True)
+    second = spawn([*day_flags(restart_args), "--resume", str(run_dir),
+                    "--arm", args.arm])
     second.wait()
     gap = round(time.time() - killed_at_wall, 2)
 

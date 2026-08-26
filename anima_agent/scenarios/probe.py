@@ -66,7 +66,17 @@ TURNS = 3
 #: room for a reflex to run, short enough that a model which simply stops talking ends
 #: the run instead of idling for eight minutes. The clock is a backstop here: `TURNS`
 #: is what ends a probe (`scripts/run_b5.py`).
-PROBE_TICKS = 150
+#:
+#: **D10.** It was 150, which at `PROBE_TICK_S` is thirty seconds — and
+#: `wait_for_event` accepts `seconds` up to 300 (`tools/v1.py:378`). So a model whose
+#: FIRST move was a legal thirty-second wait consumed the entire probe, got one turn
+#: instead of three, and was judged `stuck` on a predicate it was never given three
+#: chances at. B5-E was scored that way in all six of its first runs, in both arms.
+#: Three maximum-length waits would be 4,500 ticks and a probe that idles for fifteen
+#: minutes, which is the thing the paragraph above refuses; 750 ticks is **three turns
+#: of the longest wait the mock actually produces** (30s observed, twice) plus room for
+#: a reflex, and it is a backstop again rather than the thing that ends the run.
+PROBE_TICKS = 750
 
 #: The mock's pump, same as scenario D's — every activity budget converts through it.
 PROBE_TICK_S = 0.2

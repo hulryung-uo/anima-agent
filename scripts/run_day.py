@@ -150,6 +150,16 @@ def open_memory(args, log, *, scenario_name: str):
     """
     if args.memory == "none":
         return None, None
+    if args.memory == "fresh" and args.resume:
+        # D11, found by the first mock B4. `fresh` empties the persona directory, and
+        # `goals.md` is in it — so a restart handed the same flags as the day it is
+        # resuming would delete the standing goal on its way in, and then §8.2's `goal`
+        # row would fail against an empty string. That is not a flag combination anyone
+        # means: the whole of B4-files is "the intention survived in a FILE".
+        raise SystemExit(
+            "--memory fresh with --resume would empty the memory the restart is "
+            "supposed to read (goals.md included). Pass the persona directory instead: "
+            "--memory <name-or-path>, or --memory none for a day that keeps nothing.")
     from anima_agent.memory.store import MemoryStore, set_active
 
     root = Path(args.memory_root)
@@ -316,7 +326,8 @@ def restart_scenario(args, log, state, prior):
     return scenario, b1
 
 
-def make_precheck(state, store, restart_meta: dict, run_dir: Path):
+def make_precheck(state, store, restart_meta: dict, run_dir: Path, *,
+                  expect_bridge: bool = True):
     """§8.2's eight rows, run after `attach` and before the model (see `day.run`).
 
     Everything it needs is a value somebody else already read: `restart_check` itself
@@ -347,7 +358,7 @@ def make_precheck(state, store, restart_meta: dict, run_dir: Path):
             carried_obs=0 if verdict is None else int(verdict.carried),
             controller=controller, sensed=loop.sensed, goal_current=goal,
             orphan_pids_alive=orphans.get("alive") or (),
-            bridge_log_text=text,
+            bridge_log_text=text, expect_bridge=expect_bridge,
             pack_serials=pack, ground_serials=ground)
         (run_dir / "restart_check.json").write_text(
             json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")
@@ -618,7 +629,8 @@ def main(argv: list[str] | None = None) -> int:
                       memory=store, reflect=reflector,
                       precheck=make_precheck(state, store,
                                              getattr(b1, "restart_meta", {}) or {},
-                                             Path(log.run_dir)),
+                                             Path(log.run_dir),
+                                             expect_bridge=b1 is not None),
                       extra_meta=_restart_meta(args, state, b1))
     wall = time.time() - t0
     if store is not None:
