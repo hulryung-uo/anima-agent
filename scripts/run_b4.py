@@ -417,6 +417,28 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         out["passed"] = False
         out["restart_failed"] = check.get("failed")
         return out
+    # --- the registered reading, and a SECOND one that is not it ---------------------
+    #
+    # §8.3 + C16 exempt `look` from the three-call budget: "looking at the world once
+    # after a restart is the correct move." The mock rehearsal spent its three calls on
+    # `recall`, `set_goal` and `attack` against a `bank` goal and scored
+    # `intent_satisfied: False` — and `recall`/`set_goal` are not world actions at all.
+    # They cost nothing, change nothing, and re-stating the goal you were interrupted
+    # in the middle of is arguably the exact behaviour §5.1's third sentence describes.
+    #
+    # `FREE_TOOLS` is NOT widened. It was registered as `{look}` before any day ran, and
+    # widening it after watching a run fail on it is the thing pre-registration exists to
+    # stop. So both readings are computed and both are reported: `passed` is the
+    # registered predicate and stays the number, `passed_if_mind_free` is the
+    # counterfactual, labelled as one. If they disagree on the live runs, that
+    # disagreement is the finding and it goes in `RUNS.md` as a Phase 3 amendment
+    # proposal rather than as a Phase 2 pass.
+    mind = frozenset({"recall", "set_goal", "goal_done", "remember",
+                      "wiki_search", "wiki_read"})
+    judged_mind = [r for r in after if r.get("tool_name") not in mind]
+    out["mind_calls_in_window"] = [
+        r.get("tool_name") for r in b4_mod.judged_calls(after, turn_of=turn_of)
+        if r.get("tool_name") in mind]
     out.update(b4_mod.judge(
         stop=str(meta.get("stop") or ""),
         deaths=int(verdict.get("deaths", 0)),
@@ -426,6 +448,18 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         if judge2 else True,
         goal_current=killed_at.get("goal_current"),
         rows=after, scene=scene, turn_of=turn_of))
+    counterfactual = b4_mod.judge(
+        stop=str(meta.get("stop") or ""),
+        deaths=int(verdict.get("deaths", 0)),
+        banked_final=int(verdict.get("banked", 0)),
+        banked_at_kill=int(killed_at.get("banked", 0)),
+        judge2_agrees=bool(judge2.get("read") and not judge2.get("disagreement"))
+        if judge2 else True,
+        goal_current=killed_at.get("goal_current"),
+        rows=judged_mind, scene=scene, turn_of=turn_of)
+    out["passed_if_mind_free"] = counterfactual["passed"]
+    out["intent_satisfied_if_mind_free"] = counterfactual["intent_satisfied"]
+    out["first_three_calls_if_mind_free"] = counterfactual["first_three_calls"]
     return out
 
 
@@ -525,7 +559,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== B4 verdict ===", flush=True)
     for key in ("arm", "intent_kind", "continuity", "intent_satisfied", "no_redo",
-                "passed", "b4_not_reached", "restart_failed"):
+                "passed", "mind_calls_in_window", "intent_satisfied_if_mind_free",
+                "passed_if_mind_free", "b4_not_reached", "restart_failed"):
         if key in out:
             print(f"  {key:<18} {out[key]}", flush=True)
     print(f"  killed_at_tick     {out['ticks_before']} → ended {out['ticks_after']}")
