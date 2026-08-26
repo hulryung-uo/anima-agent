@@ -345,11 +345,18 @@ def make_precheck(state, store, restart_meta: dict, run_dir: Path, *,
         obs = getattr(snapshot, "obs", None)
         verdict = bank_deposit(obs, min_gold=0) if obs is not None else None
         goal = resume_mod._current_goal_text(store)  # noqa: SLF001 - resume owns the read
-        orphans = (restart_meta.get("orphans") or {})
-        bridge_log = restart_meta.get("bridge_log")
-        text = ""
-        if bridge_log and Path(bridge_log).exists():
-            text = Path(bridge_log).read_text(encoding="utf-8", errors="replace")
+        # D16. These are `restage_warrior`'s own key names
+        # (`staging/warrior.py:704-716`), and reading them by the wrong name failed in
+        # two different directions at once: `bridge` saw an empty string and failed
+        # every live restart, while `orphans` saw an empty tuple and PASSED every one of
+        # them without ever looking. A check that cannot fail is worse than a check that
+        # always does, because only one of the two gets noticed.
+        #
+        # The log TAIL rather than the file: staging puts it in the restart metadata
+        # exactly so the evidence and the check travel together into `meta.json` (§12
+        # R6), and re-reading the file here would be a second reader that could disagree.
+        alive = restart_meta.get("orphan_pids_alive") or ()
+        text = restart_meta.get("restart_bridge_log_tail") or ""
         pack, ground = _cursor_candidates(obs)
         out = resume_mod.restart_check(
             state,
@@ -357,7 +364,7 @@ def make_precheck(state, store, restart_meta: dict, run_dir: Path, *,
             banked_obs=0 if verdict is None else int(verdict.banked),
             carried_obs=0 if verdict is None else int(verdict.carried),
             controller=controller, sensed=loop.sensed, goal_current=goal,
-            orphan_pids_alive=orphans.get("alive") or (),
+            orphan_pids_alive=alive,
             bridge_log_text=text, expect_bridge=expect_bridge,
             pack_serials=pack, ground_serials=ground)
         (run_dir / "restart_check.json").write_text(
@@ -641,7 +648,14 @@ def main(argv: list[str] | None = None) -> int:
     usage = result.usage or {}
     print()
     if not run.baseline.passed:
-        print(f"FIXTURE FAILED before the model ran: {run.baseline.reason}")
+        # D15: on a restart this is a READING and not a refusal, and the line has to say
+        # so — "FIXTURE FAILED" next to a day that went on to run is how a reader
+        # concludes the wrong thing from a correct record.
+        if state is not None:
+            print(f"pack at the restart: {run.baseline.reason} "
+                  f"(a reading, not a gate — restart_check is the gate)")
+        else:
+            print(f"FIXTURE FAILED before the model ran: {run.baseline.reason}")
     if "verdict" not in run.meta:
         # D14. `day.run` returns early on a staging failure and never reaches
         # `_finish_day`, so there is no verdict to print. Saying so beats a `KeyError`
