@@ -166,22 +166,34 @@ def test_seven_equips_are_one_tool_call_seven_steps_and_eight_pairs(day):
 
 
 def test_the_pairs_the_skill_would_have_erased(day):
-    """§13 C11, measured. `pairs.jsonl` is built out of `tool_calls.jsonl`
-    (`scripts/distill.py`) and a skill call is ONE row — so the `pairs/1` reading of
-    this day is 1 pair where the hand-driven day is 7. That loss is real, it is what
-    `skill_steps.jsonl` exists to repair, and this test is what would notice if the
-    repair were ever quietly removed."""
+    """§13 C11, measured — and P3-E's `pairs/2` is the measurement of the repair.
+
+    `pairs.jsonl` is built out of `tool_calls.jsonl` (`scripts/distill.py`) and a skill
+    call is ONE row — so the `pairs/1` reading of this day is 1 pair where the
+    hand-driven day is 7. That loss is real, it is what `skill_steps.jsonl` exists to
+    repair, and this test is what would notice if the repair were ever quietly removed.
+
+    P3-E wired the repair through: `scripts/distill.py` now reads the second file and
+    emits `pairs/2`, so the `pairs/1` reading of this directory is no longer the whole
+    output — it is the PROJECTION of it onto `by == "model"`, which is where the one row
+    still is. The number to watch is that one, not the total.
+    """
     import distill as distill_mod
 
     runner, log, _body, _prev = day()
     runner.dispatch("gear_up", {})
-    only_the_parent = distill_mod.distill(log.run_dir)
+    pairs = distill_mod.distill(log.run_dir)
+    only_the_parent = [p for p in pairs if p["by"] == "model"]
     assert len(only_the_parent) == 1
     assert only_the_parent[0]["action"]["tool"] == "gear_up"
-    assert only_the_parent[0]["schema"] == "pairs/1"
+    assert only_the_parent[0]["schema"] == "pairs/2"
+    assert only_the_parent[0]["skill_call_idx"] is None
 
     restored = interleave(rows(log), rows(log, SKILL_STEPS_FILE))
     assert len(restored) == 8
+    # And that is exactly what the distilled file now holds, one row per primitive.
+    assert len(pairs) == 8
+    assert sum(1 for p in pairs if p["by"] == "skill:gear_up@1") == 7
 
 
 def test_the_same_seven_by_hand_are_seven_tool_calls(day):

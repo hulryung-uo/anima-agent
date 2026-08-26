@@ -57,12 +57,26 @@ from anima_agent.skills.runtime import (                                # noqa: 
 
 GENERATED = REPO_ROOT / "anima_agent" / "skills" / "generated"
 
+
+def _library_default() -> Path:
+    """Where the index lives — P3-E's answer if it is importable, ours if it is not."""
+    try:
+        from anima_agent.skills.library import LIBRARY_PATH  # type: ignore
+    except ImportError:
+        return REPO_ROOT / "library.json"
+    return Path(LIBRARY_PATH)
+
 #: §5.1's index, and it is the ONLY file `--promote` writes. P3-E owns
 #: `anima_agent/skills/library.py` (registration, search, exposure, versioning,
-#: retirement); when that module exists this script defers to its `register()` and its
-#: own path, so that "a row is added in one place" stays true — the same rule
-#: `kb/tools.py:17-19` states about rankings, applied to the library index.
-LIBRARY_JSON = REPO_ROOT / "library.json"
+#: retirement) and this script defers to its `register()`, so that "a row is added in
+#: one place" stays true — the same rule `kb/tools.py:17-19` states about rankings,
+#: applied to the library index.
+#:
+#: The path is READ from that module rather than declared here for the same reason, and
+#: stays a module-level name so a test can point it somewhere else. `_library_module()`
+#: still tolerates the module's absence: the fallback below is what ran before P3-E
+#: landed and it is cheaper to keep than to argue about.
+LIBRARY_JSON = _library_default()
 
 
 # =====================================================================================
@@ -168,9 +182,7 @@ def _library_module() -> Any:
 
 
 def library_path() -> Path:
-    module = _library_module()
-    path = getattr(module, "LIBRARY_PATH", None)
-    return Path(path) if path else LIBRARY_JSON
+    return Path(LIBRARY_JSON)
 
 
 def read_library() -> dict:
@@ -212,11 +224,23 @@ def promote(name: str, *, today: str | None = None) -> dict:
 
     module = _library_module()
     report = row["report"]
+    # §5.3's second exposure rule ("오늘의 시나리오와 `task.json` 의 시나리오가 같은 것")
+    # reads this, and `task.json` is where `skills/tasks.py` already wrote it — so it is
+    # carried into the row rather than guessed at exposure time.
+    task_json = row["dir"] / "task.json"
+    scenario = "warrior_day"
+    if task_json.exists():
+        try:
+            scenario = str(json.loads(task_json.read_text(encoding="utf-8"))
+                           .get("scenario") or scenario)
+        except json.JSONDecodeError:
+            pass
     entry = {
         "name": name,
         "version": int(report.get("version", 1)),
+        "scenario": scenario,
         "task": report.get("task"),
-        "dir": str(row["dir"].relative_to(REPO_ROOT)),
+        "dir": _relative(row["dir"]),
         "gate": report.get("run_dir"),
         "fitness": {"skill": (report.get("stage3") or {}).get("skill_fitness"),
                     "noop": (report.get("stage3") or {}).get("noop_fitness")},
@@ -231,11 +255,26 @@ def promote(name: str, *, today: str | None = None) -> dict:
     }
     register = getattr(module, "register", None)
     if callable(register):
-        return register(entry)
+        return register(entry, path=library_path())
     index = read_library()
     index.setdefault("skills", []).append(entry)
     library_path().write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
     return entry
+
+
+def _relative(path: Path) -> str:
+    """Repo-relative when it can be, absolute when it cannot.
+
+    A row's `dir` is read back by `skills/library.py` and resolved against the repo
+    root, so relative is the form that survives the checkout moving. A directory
+    outside the repo — a test's `tmp_path` — keeps its absolute path rather than
+    raising: the index has to be writable from a test, or the only way to exercise
+    `--promote` is against the real one.
+    """
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _split_md(text: str) -> tuple[str, str]:

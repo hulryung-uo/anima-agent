@@ -10,9 +10,23 @@ one, whether the call earned anything, whether a reflex was holding the body whi
 ran, and whether it was ever escalated.
 
 **Why after the day and not during it** (§9.2). The join rule — "the k-th `mcp__uo__*`
-tool use is `tool_call_idx` k" (`llm/claude_sdk.py:864-865`) — already exists once. A
-live writer would need a second copy of it, and a second copy is a thing that drifts.
-This script READS `turns.jsonl`, where the backend already applied it.
+tool use is `tool_call_idx` k" (`llm/claude_sdk.py:907`) — already exists once. A live
+writer would need a second copy of it, and a second copy is a thing that drifts. This
+script READS `turns.jsonl`, where the backend already applied it. (The line number was
+`:864-865` here and `:668` in two places in PHASE2-IMPL; PHASE3-IMPL §13 C17 measured
+all three against the file and made the correction a work item rather than a silent
+edit — §12 R5's sample of drifted citations gets to keep this one.)
+
+**`pairs/2`** (§9.1). A skill call is ONE row of `tool_calls.jsonl`, so a day that runs
+three skills loses about half of the (observation → tool call) pairs §9 exists to
+collect: **a successful skill library erases its own distillation data** (§13 C11). So
+this script also reads `skill_steps.jsonl` and interleaves the two into one
+chronological list (`skills/steps.py::interleave`, which owns that column set), and
+every row carries two more columns: `by` (`"model"` or `"skill:<name>@<v>"`) and
+`skill_call_idx` (the parent call, `null` when the model called the tool itself).
+**`pairs/1` rows are still readable** — they meant `by: "model"`, `skill_call_idx:
+null` all along, which is why the schema could grow instead of being replaced, and why
+Phase 2's 1,200–1,800 pairs do not die.
 
 **What is not recomputed.** `day_class` is `scripts/classify.py`'s output, called as a
 function; `b1_passed` is `meta.json`'s, written by the harness at the end of the day;
@@ -41,7 +55,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import classify as classify_mod  # noqa: E402
 
-SCHEMA = "pairs/1"
+from anima_agent.skills.steps import SKILL_STEPS_FILE, interleave  # noqa: E402
+
+SCHEMA = "pairs/2"
+
+#: What a row from before §9.1 is. `select()` reads `by` through `_by`, so a file
+#: written by the `pairs/1` version of this script selects exactly as it did then.
+LEGACY_SCHEMA = "pairs/1"
 
 #: §9.2. `ok` is a fact about the WORLD's answer, not about the model's luck:
 #: `blocked`/`timeout`/`refused`/`no_offer` are information (PHASE1-IMPL §4) and are
@@ -226,11 +246,46 @@ def day_labels(run_dir: Path, meta: dict) -> dict:
 
 # --- one run directory -> pairs.jsonl -------------------------------------------------
 
+def exec_order(rows: list[dict]) -> list[int]:
+    """Positions of `rows` in the order the BODY saw them.
+
+    `interleave` sorts a skill's parent row before its own children, which is what a
+    reader wants: the call, then what it did. The body saw the opposite — the parent row
+    of `tool_calls.jsonl` is written after `spec.run` returns (`tools/runner.py`), so
+    every primitive inside the skill happened first.
+
+    The credit columns have to use the second order and the file has to keep the first.
+    Computing `banked_delta` down the display order would make the first step of every
+    skill look like a loss of the whole skill's earnings, because the parent row ahead
+    of it already carries the final number. So this returns the permutation, the value
+    series is walked through it, and the rows go out unmoved.
+    """
+    def key(pair: tuple[int, dict]) -> tuple:
+        pos, row = pair
+        idx = row.get("skill_call_idx")
+        if idx is None:
+            idx = row.get("tool_call_idx")
+        # A step sorts before its parent (0 < 1) and among steps by `step_idx`.
+        step = row.get("step_idx")
+        is_step = row.get("by", "model") != "model"
+        return ((1 << 30) if idx is None else int(idx),
+                0 if is_step else 1,
+                int(step or 0) if is_step else 0,
+                pos)
+    return [pos for pos, _row in sorted(enumerate(rows), key=key)]
+
+
 def distill(run_dir: Path) -> list[dict]:
     """§9.2's rows for one day. Every field is read; two are computed (see the header)."""
     run_dir = Path(run_dir)
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-    rows = read_jsonl(run_dir / "tool_calls.jsonl")
+    calls = read_jsonl(run_dir / "tool_calls.jsonl")
+    steps = read_jsonl(run_dir / SKILL_STEPS_FILE)
+    # §9.1, and `skills/steps.py` owns the shape: one chronological list, each row
+    # tagged `by` and `skill_call_idx`. A day with no skills gets its `tool_calls.jsonl`
+    # back unchanged except for those two columns, which is exactly what `pairs/1` rows
+    # always meant.
+    rows = interleave(calls, steps)
     turns = turn_join(read_jsonl(run_dir / "turns.jsonl"))
     day_rows = read_jsonl(run_dir / "day.jsonl")
     wakes = wake_join(day_rows)
@@ -248,7 +303,11 @@ def distill(run_dir: Path) -> list[dict]:
     alarms_by_tick = {int(a.get("tick") or 0): str(a.get("name") or "")
                       for a in ((meta.get("day") or {}).get("watcher_alarms") or [])}
 
-    values = [r.get("judge_value_after") for r in rows]
+    # The credit window walks the body's order (see `exec_order`), so `values` is
+    # indexed by RANK and `rank_of` maps a row back into it.
+    order = exec_order(rows)
+    rank_of = {pos: rank for rank, pos in enumerate(order)}
+    values = [rows[pos].get("judge_value_after") for pos in order]
 
     def value_at(i: int) -> int | None:
         v = values[i] if 0 <= i < len(values) else None
@@ -256,18 +315,24 @@ def distill(run_dir: Path) -> list[dict]:
 
     out: list[dict] = []
     for pos, row in enumerate(rows):
+        by = str(row.get("by") or "model")
+        parent = row.get("skill_call_idx")
         idx = row.get("tool_call_idx")
-        join = turns.get(idx) if isinstance(idx, int) else None
+        # A step has no `tool_call_idx` of its own; it is joined to a turn through the
+        # skill call that ran it, which IS the model's decision (§9.3 rule 5).
+        join_idx = idx if by == "model" else parent
+        join = turns.get(join_idx) if isinstance(join_idx, int) else None
         wake_idx = (join or {}).get("wake_idx")
         wake = wakes.get(wake_idx) if isinstance(wake_idx, int) else None
         tick = None if wake is None else int(wake.get("tick") or 0)
         kind = row.get("outcome_kind")
 
-        here = value_at(pos)
-        prev = next((value_at(j) for j in range(pos - 1, -1, -1)
+        rank = rank_of[pos]
+        here = value_at(rank)
+        prev = next((value_at(j) for j in range(rank - 1, -1, -1)
                      if value_at(j) is not None), None)
         delta = None if here is None or prev is None else here - prev
-        ahead = [value_at(j) for j in range(pos, min(len(rows), pos + CREDIT_K + 1))]
+        ahead = [value_at(j) for j in range(rank, min(len(values), rank + CREDIT_K + 1))]
         seen = [v for v in ahead if v is not None]
         delta_k = (max(seen) - here) if (here is not None and seen) else None
 
@@ -280,15 +345,15 @@ def distill(run_dir: Path) -> list[dict]:
             reward = 0.0
 
         repeated = bool(tick is not None and alarms_by_tick.get(tick) == LOOP_ALARM)
-        after_restart = bool(restart_idx is not None and isinstance(idx, int)
-                             and idx >= restart_idx)
+        after_restart = bool(restart_idx is not None and isinstance(join_idx, int)
+                             and join_idx >= restart_idx)
 
         out.append({
             "schema": SCHEMA,
             "run_id": meta.get("run_id"),
             "tag": meta.get("tag"),
             "scenario": meta.get("scenario"),
-            "phase": 2,
+            "phase": 3 if steps else 2,
             "model": (meta.get("backend") or {}).get("model") or "claude-opus-5",
             "effort": (meta.get("backend") or {}).get("effort"),
             "session_id": (meta.get("backend") or {}).get("session_id"),
@@ -297,6 +362,13 @@ def distill(run_dir: Path) -> list[dict]:
             "turn": (join or {}).get("turn"),
             "message_id": (join or {}).get("message_id"),
             "tool_call_idx": idx,
+            # §9.1's two new columns. `by` is `"model"` or `"skill:<name>@<v>"` and
+            # `skill_call_idx` is the parent call — an equality against
+            # `tool_call_idx`, not a reconstruction. `step_idx` rides along because a
+            # reader who has the parent wants the primitives in order.
+            "by": by,
+            "skill_call_idx": parent,
+            "step_idx": row.get("step_idx") if by != "model" else None,
             # The WAKE's tick (see `reflex_spans`): `tool_calls.jsonl` carries no tick
             # and C21 keeps it that way, so this locates the call to a wake and not to
             # a moment. `ts` below is the moment.
@@ -371,14 +443,34 @@ def _interrupted_by(row: dict) -> str | None:
 
 # --- §9.3's selector -------------------------------------------------------------------
 
+def _by(pair: dict) -> str:
+    """A row's `by`, with `pairs/1`'s answer for a row that predates the column.
+
+    A `pairs/1` file has no `by` and every row in it was the model's — that is what the
+    file meant. Defaulting here rather than migrating the files is the whole reason §9.1
+    grew the schema instead of replacing it (§13 C11).
+    """
+    return str(pair.get("by") or "model")
+
+
 def select(pairs: list[dict], max_repeated: float = MAX_REPEATED_FRACTION) -> dict:
-    """§9.3's four rules, in order, with a count of what each one removed."""
+    """§9.3's five rules, in order, with a count of what each one removed.
+
+    Rule 5 is §9.1's: **a row whose `by` is `skill:*` does not go into L2's training
+    set.** What L2 learns is "given this observation, which tool do I call", and a
+    primitive inside a skill is not that decision — the code made it. The PARENT row is
+    kept, because calling the skill IS the decision. It is the same cut `reflex.jsonl`
+    exists to make, one level up.
+    """
     stats = {"in": len(pairs)}
     kept = [p for p in pairs if p["labels"].get("kernel_ok")]
     stats["dropped_not_kernel_ok"] = len(pairs) - len(kept)
     before = len(kept)
     kept = [p for p in kept if p["labels"].get("kind") not in DROP_KINDS]
     stats["dropped_body_error"] = before - len(kept)
+    before = len(kept)
+    kept = [p for p in kept if not _by(p).startswith("skill:")]
+    stats["dropped_skill_steps"] = before - len(kept)
 
     positives = [p for p in kept if not p["labels"].get("repeated")]
     negatives = [p for p in kept if p["labels"].get("repeated")]

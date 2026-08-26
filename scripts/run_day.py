@@ -256,6 +256,40 @@ def condition_tools(args, store):
     return TOOLS_V2, SYSTEM_PROMPT_DAY_MIND, note
 
 
+def condition_skills(args, tools, scenario_name):
+    """PHASE3-IMPL §5.3: which skills this day carries, and the block that says so.
+
+    Returns `(tools, block)`. The tool set grows by at most `SKILL_EXPOSED_MAX`, never
+    past `TOOL_TOTAL_MAX`, and every skill left out leaves a SENTENCE in the block
+    rather than just being absent — a day that quietly carried four skills while
+    `meta.json` said six would be a day nobody could read afterwards.
+
+    The block is written before the model runs, which is §12 R11's rule ("assert the
+    condition before the day starts") applied to the second condition Phase 3 adds.
+    `controller/day.py::_fold_skills` closes it out at the end by MERGING, because R12
+    is exactly the failure of rebuilding it there.
+    """
+    if not args.skills or args.skills == "none":
+        return tools, {"enabled": False, "arm": "none"}
+    from anima_agent.skills.library import Library
+
+    path = None if args.skills in ("library", "library.json") else Path(args.skills)
+    library = Library.read(path)
+    exposure = library.choose(scenario=scenario_name, base_tools=len(tools))
+    specs, problems = library.specs(exposure.entries)
+    exposed = [e for e in exposure.entries
+               if any(s.name == e.name for s in specs)]
+    block = {
+        "enabled": True,
+        "arm": args.skills,
+        **library.meta_block(exposure),
+        "exposed": [e.ref for e in exposed],
+        "refused": list(exposure.refused) + list(problems),
+        "tools_total": len(tools) + len(specs),
+    }
+    return tuple(tools) + tuple(specs), block
+
+
 def build_backend(args, state=None):
     """The backend, and — on a restart — which of §3.2's two arms it is.
 
@@ -561,6 +595,12 @@ def main(argv: list[str] | None = None) -> int:
     mind.add_argument("--no-reflect", dest="reflect", action="store_false",
                       help="§2: run the day without L3. An experiment change — a day "
                            "with a memory and no reflection is not D1")
+    mind.add_argument("--skills", default="none", metavar="none|LIBRARY.json",
+                      help="PHASE3-IMPL §5.3: expose the library's skills as tools. "
+                           "'none' is Phase 2's day; a path (or 'library.json') opens "
+                           "the index and lets the night before choose the six. A "
+                           "skill registered TODAY is refused — the session's tool set "
+                           "is fixed when it opens (§5.3)")
     mind.add_argument("--reflect-model", default="claude-opus-5")
     mind.add_argument("--reflect-effort", default="high",
                       choices=["low", "medium", "high", "xhigh", "max"])
@@ -619,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
     # says which of §8.5's three arms this day is.
     store, memory_note = open_memory(args, log, scenario_name=scenario.name)
     tools, mind_prompt, tools_note = condition_tools(args, store)
+    tools, skills_block = condition_skills(args, tools, scenario.name)
+    log.meta({"skills": skills_block})
     if mind_prompt is not None:
         scenario = dataclasses.replace(scenario, system_prompt_template=mind_prompt)
     deeds = open_deeds(args, store, log, state)
@@ -639,7 +681,11 @@ def main(argv: list[str] | None = None) -> int:
           f"idle={args.idle_wake_ticks} cap=${backend.max_budget_usd:g}"
           f"{' · tag=' + args.tag if args.tag else ''}", flush=True)
     print(f"goal: {scenario.goal}", flush=True)
-    print(f"tools: {len(tools)} ({args.tools})", flush=True)
+    print(f"tools: {len(tools)} ({args.tools}"
+          f"{' + ' + str(len(skills_block.get('exposed') or ())) + ' skills' if skills_block.get('enabled') else ''})",
+          flush=True)
+    for sentence in skills_block.get("refused") or ():
+        print(f"  ! {sentence}", flush=True)
     if store is None:
         print("memory: none · reflect: off", flush=True)
     else:

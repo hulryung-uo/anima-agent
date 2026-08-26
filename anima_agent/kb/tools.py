@@ -3,7 +3,7 @@
 PHASE2-IMPL §4.3 settled where these read from and it was not the obvious place. The
 `../uowiki` MCP server exists, has six tools, and already holds one of our twelve pages
 — and it is not what these call. Four reasons, and the first is the one that decides:
-the session's initialisation assertion (`llm/claude_sdk.py:627-647`) requires the tool
+the session's initialisation assertion (`llm/claude_sdk.py:862-882`) requires the tool
 set to be exactly ours with exactly one connected server, and that assertion is the
 only thing that has kept every run since the PoC comparable. A second server widens it.
 The other three: the server's write tools `git commit`, its search re-reads 2,412 pages

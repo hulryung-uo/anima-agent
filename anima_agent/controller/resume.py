@@ -18,7 +18,7 @@ thing in it.
 **Accounting, which the world cannot answer.** `spent_usd`, `deaths`, `kills`,
 `looted_gold`, the reflex totals, `tool_call_idx`/`wakes`/`turn` (C15 — the restart
 writes into the SAME run directory, so those three counters are seeded rather than
-restarted and the join rule in `llm/claude_sdk.py:668` still holds). A new process has
+restarted and the join rule in `llm/claude_sdk.py:907` still holds). A new process has
 no way to learn any of it by looking, and half of it is the verdict.
 
 **The clock, which must not stretch.** `ticks_done` becomes `DayClock.offset`, so the

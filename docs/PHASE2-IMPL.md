@@ -149,7 +149,7 @@ memory tool 의 `/memories` 로 마운트하면 파일은 한 바이트도 안 �
 흉내내면, 존재하지 않는 도구의 인터페이스에 맞춰 우리 로그·테스트·리포트를 짜게 된다.
 
 부수 결정 하나: **uowiki MCP 서버를 붙이지 않는다**(§4.3 이 근거를 적는다). 지금 세션은 MCP
-서버가 정확히 하나이고, 초기화 단언(`llm/claude_sdk.py:627-647`)이 "도구 집합이 정확히
+서버가 정확히 하나이고, 초기화 단언(`llm/claude_sdk.py:862-882`)이 "도구 집합이 정확히
 우리 것이고 `uo` 서버가 connected"를 요구한다. 그 단언은 PoC 부터 모든 실행을 비교 가능하게
 지켜 온 것이고, Phase 2 에서 넓혀야 할 이유가 없다.
 
@@ -432,7 +432,7 @@ PLAN §9 의 반증 분기가 이것을 지목한다: "이틀째가 나아지지
 | **B1 5일차 세션이 지금도 디스크에 있다** — `b7c9296e-…jsonl`, 798,051 B, `get_session_messages` 가 **164 메시지**를 돌려준다 | 실측 |
 | **`resume=<id>` 가 우리 옵션 세트(`tools=[]`, `setting_sources=[]`, `strict_mcp_config=True`, `permission_mode="dontAsk"`, SDK MCP 서버 1개)에서 동작한다.** 재개된 세션이 **이전 프로세스의 툴 결과를 도구 없이 회상**했다 | 실측(프로브 1·2) |
 | **`resume` 만 주면 세션 id 가 유지되고**(`same_id_as_A: true`), `fork_session=True` 를 주면 새 id 가 생기고 원본은 남는다 | 실측 |
-| **초기화 단언이 재개 세션에서도 통과한다** — `init_tools == ["mcp__uo__look"]`, `mcp uo connected` | 실측(프로브 2). `llm/claude_sdk.py:627-647` 은 B4 를 위해 **고칠 필요가 없다** |
+| **초기화 단언이 재개 세션에서도 통과한다** — `init_tools == ["mcp__uo__look"]`, `mcp uo connected` | 실측(프로브 2). `llm/claude_sdk.py:862-882` 은 B4 를 위해 **고칠 필요가 없다** |
 | **`total_cost_usd` 는 재개를 건너 누적되지 않는다** — A 가 $0.013079 로 끝난 세션을 재개한 첫 응답이 $0.000814 | 실측. `DayController._fold_cost`(`controller/day.py:650-668`)는 "값이 직전보다 낮으면 그 값 자체를 더한다"로 이미 이 경우에 옳지만, **하루 예산은 우리가 파일로 이어 붙여야 한다**(§3.3) |
 | `isAutoCompactEnabled: true`, **`autoCompactThreshold: 967000`** | 실측. §6 |
 | `context_management`/`clear_tool_uses`/memory tool 은 **여전히 없다** | 옵션 전체(`types.py:1944-2415`)에 부재. PHASE1-IMPL §2.5 의 판단이 0.2.144 에서도 유효 |
@@ -497,7 +497,7 @@ message" 까지 경고한다. B4-resume 의 구현은:
 (`runlog.py:38-42`) 모든 writer 가 append 다. 그래서 `tool_calls.jsonl` 에 **새 열을 더할 필요가
 없다** — 대신 세 카운터를 `resume.json` 에서 **시드한다**: `ToolRunner.tool_call_idx`,
 `DayController.wakes`, 백엔드의 `turn_count`. 셋이 이어지면 조인 규칙
-(`llm/claude_sdk.py:668`)도, (b) 체크의 3연속 판정도, `banked_running_max` 의 계산
+(`llm/claude_sdk.py:907`)도, (b) 체크의 3연속 판정도, `banked_running_max` 의 계산
 (`controller/day.py` 의 `_finish_day`)도 그대로 성립한다(§13 C15).
 
 `meta.json` 은 덮어쓰기가 아니라 `segments: [{seg, started_at, ended_at, ticks, turns,
@@ -671,7 +671,7 @@ B5(§7)의 여러 픽스처가 정확히 이 질문을 묻는다.
 
 MCP 서버(`../uowiki/tools/mcp_server.py:232-248`, 도구 6종)를 붙이지 **않는** 이유 넷:
 
-1. **초기화 단언.** `llm/claude_sdk.py:627-647` 은 세션의 도구 집합이 정확히 우리 것이고
+1. **초기화 단언.** `llm/claude_sdk.py:862-882` 은 세션의 도구 집합이 정확히 우리 것이고
    `uo` 서버 하나가 connected 임을 요구한다. 두 번째 서버를 붙이면 이 단언을 넓혀야 하고,
    그것은 PoC 부터 모든 실행을 비교 가능하게 지켜 온 유일한 장치다.
 2. **쓰기 도구가 딸려 온다.** `wiki_update_page`/`wiki_file_report`(`mcp_server.py:158,191`)는
@@ -1182,7 +1182,7 @@ Phase 0 과 Phase 1 과 Phase 2 의 행을 나란히 읽을 수 있어야 한다
 ### 9.2 하루가 끝난 뒤 만드는 파일 — `pairs.jsonl`
 
 `scripts/distill.py <run_dir>` 가 위의 여섯 파일을 조인해 만든다. **살아 있는 동안 안 쓰는
-이유**: 조인 규칙("k번째 `mcp__uo__*` 툴 사용이 `tool_call_idx` k", `llm/claude_sdk.py:668`)의
+이유**: 조인 규칙("k번째 `mcp__uo__*` 툴 사용이 `tool_call_idx` k", `llm/claude_sdk.py:907`)의
 사본을 하나 더 만들면 그것이 언젠가 드리프트한다. 사후 스크립트는 그 규칙을 **읽어서** 쓴다.
 
 **행 스키마 — 확정.**
@@ -1388,6 +1388,7 @@ A–E 는 네트워크·LLM·샤드 없이 진행된다.
 | **C19** | (b) | uowiki MCP 서버를 붙이면 초기화 단언(`llm/claude_sdk.py:627-647`)을 넓혀야 하고, 쓰기 도구 둘(`wiki_update_page`/`wiki_file_report`)이 딸려 오고, `search` 가 매 질의마다 2,412 페이지를 읽으며 **`ja/`/`ko/` 를 제외하지 않는다**(anima2 `wiki.py:74` 는 제외한다) | §4.3 — MCP 대신 anima2 `wiki.py` 로컬 인덱스를 벤더링(패치 12)하고, 도구 둘을 우리 `uo` 서버에 둔다. 단언은 한 글자도 안 바뀐다 |
 | **C20** | (b) | `--memory none` 인데 `Reflector` 가 켜져 있으면, **대조군만 L3 비용을 문다** | §2.4 — `--memory none` 이면 반성도 꺼지고 `reflect.enabled` 가 그것을 말한다. §8.5 의 체크 (m)도 `enabled` 를 먼저 본다 |
 | **C21** | (a) | 인용 줄 여섯이 어긋나 있었다: `scenarios/base.py:96`→**`:91`**, `tools/runner.py:122`→**`:123`**, `llm/claude_sdk.py:657`→**`:668`**, `judge.py:75`→**`:74`**, anima2 `cognition.py:721/798`→**`:722/795`**, `memory.py:97`→**`:101`** | 전부 본문에서 교체. 이 항목이 표에 있는 이유는, 여섯 개를 조용히 고치면 §12 R5 의 표본이 하나 사라지기 때문이다 |
+| **C21+** | (a) | **2026-08-27 추가, PHASE3-IMPL §13 C17 이 실측.** 위 여섯을 고친 뒤에도 다섯 곳이 어긋나 있었다: 조인 규칙 인용 `llm/claude_sdk.py:668`(`:500`, `:1185`)은 지금 **`:907`** 이고, 초기화 단언 인용 `:627-647`(`:152`, `:435`, `:674`)은 지금 **`:862-882`**(`_check_init`)이다. PHASE3-IMPL §9.1·§5.3 이 그 두 곳 위에 서 있어서 실측이 필요했다 | 다섯 줄 전부 이 문서에서 교체, 그리고 같은 두 인용을 든 소스 넷도 함께(`anima_agent/kb/tools.py:6`, `controller/resume.py:21`, `controller/day.py:1566`, `tests/test_sdk_resume.py:8`, `scripts/distill.py:13`) — P3-E. **위 C15·C19 행의 인용은 안 고친다**: §13 은 그때 무엇을 읽었는지의 기록이고, 기록을 사후에 고치면 기록이 아니다. C21 과 같은 이유로 조용히 안 고치고 여기 적는다 — §12 R5 의 "더 있을 수 있다"는 표본이 하나 늘었고, 그것이 이 행의 값이다 |
 
 **반영하지 않은 비평 둘(기록)**
 

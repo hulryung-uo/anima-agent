@@ -21,6 +21,22 @@ So this file locks four claims, one per §9's "cannot be added later":
 
 And §9.3's selector: a day that is not `kernel_ok` contributes nothing, `body_error`
 rows are dropped outright, and `repeated` rows are capped at 15% of the output.
+
+**`pairs/2`** (PHASE3-IMPL §9.1, §13 C11) is the last block of this file, and it locks
+the thing a working skill library would otherwise destroy: a skill call is ONE row of
+`tool_calls.jsonl`, so a day that runs skills loses the (observation → tool call) pairs
+that are §9's entire purpose. Four more claims:
+
+5. **The primitives come back.** `skill_steps.jsonl` interleaves into the same list and
+   the seven `equip`s inside one `gear_up` are seven rows again.
+6. **`by` and `skill_call_idx` say who decided.** The parent is the model's decision;
+   the children are the code's, and §9.3's fifth rule drops the children from L2's set
+   while keeping the parent.
+7. **Credit is assigned in the BODY's order.** `interleave` shows a skill call before
+   its own steps, and the body saw the opposite — so a `banked_delta` computed down the
+   display order would report the first step of every skill as a loss.
+8. **`pairs/1` rows still read.** No `by`, no `skill_call_idx`: that is what they always
+   meant, and the selector treats them exactly as it did before.
 """
 
 from __future__ import annotations
@@ -123,7 +139,7 @@ def test_every_row_carries_the_schema_the_observation_the_action_and_the_result(
 
     assert len(pairs) == 4
     for row in pairs:
-        assert row["schema"] == "pairs/1"
+        assert row["schema"] == "pairs/2"
         assert row["run_id"] == RUN_ID and row["phase"] == 2
         assert set(row["observation"]) == {"report_before", "wake_line", "memory_lines",
                                            "exposed_tools"}
@@ -403,5 +419,136 @@ def test_main_writes_pairs_jsonl_next_to_the_day_it_came_from(run_dir, capsys):
     written = [json.loads(t) for t in
                (path / "pairs.jsonl").read_text().splitlines() if t.strip()]
     assert len(written) == 4
-    assert written[0]["schema"] == "pairs/1"
+    assert written[0]["schema"] == "pairs/2"
     assert "kernel_ok=True" in capsys.readouterr().out
+
+
+# --- §9.1: pairs/2, and the data a skill would otherwise erase ------------------------
+
+def step(parent: int, idx: int, tool: str, kind: str, banked: int, *,
+         skill: str = "gear_up", version: int = 1,
+         ts: str = "2026-08-26T10:00:00") -> dict:
+    """One row of `skill_steps.jsonl` — `tool_calls.jsonl`'s columns plus four (§9.1)."""
+    return {
+        "run_id": RUN_ID, "ts": ts, "skill": skill, "skill_version": version,
+        "skill_call_idx": parent, "step_idx": idx, "tool_call_idx": None,
+        "tool_name": tool, "tool_input": {"serial": f"0x{idx:08X}"}, "obs_before": {},
+        "report_before": f"report {parent}", "result_text": f"{kind}: {tool}",
+        "ok": True, "outcome_kind": kind, "judge_value_after": banked,
+        "judge_passed_after": False, "duration_ms": 9, "journal_during": [],
+    }
+
+
+@pytest.fixture
+def skill_day(run_dir):
+    """A day whose second call is `gear_up`, and whose seven `equip`s are on file.
+
+    §0.2's measured block: fourteen live days, seven `equip` calls each, identical
+    every time. This is what it looks like once it is one tool call.
+    """
+    calls = [
+        call(0, "look", "no_change", 0),
+        call(1, "gear_up", "done", 0),
+        call(2, "attack", "killed", 0),
+        call(3, "drop_into", "done", 466),
+    ]
+    steps = [step(1, i, "equip", "done", 0) for i in range(7)]
+    path = run_dir(calls=calls, turns=[turn(1, [0, 1, 2, 3])])
+    write(path, "skill_steps.jsonl", steps)
+    return path
+
+
+def test_a_skill_call_is_one_row_and_its_primitives_are_seven_more(skill_day):
+    """§13 C11: without `skill_steps.jsonl` this day is four pairs and seven decisions
+    about what to wear are simply gone."""
+    pairs = distill_mod.distill(skill_day)
+
+    assert len(pairs) == 11
+    assert all(row["schema"] == "pairs/2" for row in pairs)
+    assert all(row["phase"] == 3 for row in pairs)
+    tools = [row["action"]["tool"] for row in pairs]
+    assert tools == ["look", "gear_up"] + ["equip"] * 7 + ["attack", "drop_into"]
+
+
+def test_by_and_skill_call_idx_say_which_rows_the_code_decided(skill_day):
+    pairs = distill_mod.distill(skill_day)
+    parent = next(p for p in pairs if p["action"]["tool"] == "gear_up")
+    children = [p for p in pairs if p["by"].startswith("skill:")]
+
+    assert parent["by"] == "model" and parent["skill_call_idx"] is None
+    assert parent["tool_call_idx"] == 1
+    assert len(children) == 7
+    assert {c["by"] for c in children} == {"skill:gear_up@1"}
+    # The join is an equality against the parent's own index, not a reconstruction.
+    assert {c["skill_call_idx"] for c in children} == {1}
+    assert [c["step_idx"] for c in children] == list(range(7))
+    # A step has no `tool_call_idx` of its own, and inherits the parent's turn — which
+    # is the truth: the model made one decision and the code made seven.
+    assert all(c["tool_call_idx"] is None for c in children)
+    assert all(c["turn"] == 1 and c["wake_idx"] == 0 for c in children)
+
+
+def test_credit_is_assigned_in_the_order_the_body_saw_not_the_order_the_file_shows():
+    """§9.1 + `exec_order`. `interleave` puts a skill call before its own steps; the
+    parent row is written when the skill RETURNS, so the body saw the steps first.
+
+    Computed down the display order, the first step of a skill that banked 400 gold
+    would carry `banked_delta == -400`."""
+    rows = distill_mod.interleave(
+        [call(0, "bank_all", "done", 400)],
+        [step(0, 0, "pick_up", "done", 0, skill="bank_all"),
+         step(0, 1, "drop_into", "done", 400, skill="bank_all")])
+
+    assert [r.get("step_idx") for r in rows] == [None, 0, 1]
+    order = distill_mod.exec_order(rows)
+    assert [rows[i].get("step_idx") for i in order] == [0, 1, None]
+
+
+def test_the_first_step_of_a_skill_is_not_a_loss(skill_day):
+    pairs = distill_mod.distill(skill_day)
+    first_step = next(p for p in pairs if p["by"].startswith("skill:"))
+
+    assert (first_step["labels"]["banked_delta"] or 0) >= 0
+
+
+def test_rule_five_drops_the_steps_and_keeps_the_decision(skill_day):
+    """§9.3's fifth rule (§9.1). L2 learns "given this observation, which tool" — and a
+    primitive inside a skill is not that decision. The parent IS."""
+    pairs = distill_mod.distill(skill_day)
+    chosen = distill_mod.select(pairs)
+
+    assert chosen["stats"]["dropped_skill_steps"] == 7
+    assert all(not p["by"].startswith("skill:") for p in chosen["pairs"])
+    assert any(p["action"]["tool"] == "gear_up" for p in chosen["pairs"])
+
+
+def test_pairs_one_rows_are_still_read(run_dir):
+    """A file written by the `pairs/1` version of this script has neither new column.
+
+    That is what those rows always meant — `by: "model"`, `skill_call_idx: null` — and
+    it is the reason §9.1 grew the schema instead of replacing it. Phase 2's
+    1,200–1,800 pairs do not die.
+    """
+    pairs = distill_mod.distill(run_dir())
+    legacy = []
+    for row in pairs:
+        old = dict(row)
+        old["schema"] = distill_mod.LEGACY_SCHEMA
+        old.pop("by")
+        old.pop("skill_call_idx")
+        legacy.append(old)
+
+    chosen = distill_mod.select(legacy)
+    assert chosen["stats"]["dropped_skill_steps"] == 0
+    assert len(chosen["pairs"]) == len(legacy) == 4
+
+
+def test_a_day_without_skills_is_unchanged_by_pairs_two(run_dir):
+    """The interleave of `tool_calls.jsonl` with nothing is `tool_calls.jsonl`."""
+    pairs = distill_mod.distill(run_dir())
+
+    assert [p["action"]["tool"] for p in pairs] == ["look", "attack", "loot",
+                                                    "drop_into"]
+    assert all(p["by"] == "model" and p["skill_call_idx"] is None for p in pairs)
+    assert all(p["step_idx"] is None for p in pairs)
+    assert all(p["phase"] == 2 for p in pairs)

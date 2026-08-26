@@ -64,6 +64,7 @@ from anima_agent.foundry.fitness import FitnessBreakdown, compute_fitness  # noq
 from anima_agent.foundry.trajectory import (                            # noqa: E402
     TappedSensed, TrajectoryRecorder, TrajectorySummary,
 )
+from anima_agent.skills import library as library_mod                   # noqa: E402
 from anima_agent.skills import tasks as tasks_mod                       # noqa: E402
 from anima_agent.skills.check import CheckError                         # noqa: E402
 from anima_agent.skills.spec import SkillArg, SkillMeta, compile_skill  # noqa: E402
@@ -116,39 +117,25 @@ def load_skill(name: str, *, source_path: Path | None = None,
 
 def generated_dir(name: str, version: int = 1) -> Path:
     """§5.1. Not committed; `scripts/skill_promote.py --list` is what shows what is
-    waiting here, and a human typing `--promote` is the only path into `library.json`."""
-    base = REPO_ROOT / "anima_agent" / "skills" / "generated" / name
-    return base if version <= 1 else base / f"v{version}"
+    waiting here, and a human typing `--promote` is the only path into `library.json`.
+
+    P3-E's `skills/library.py` owns the layout now (`skill_dir`) — a version that lived
+    at two paths would make `authored_from` unreadable, which is the whole reason §5.4
+    splits the directory in the first place."""
+    return library_mod.skill_dir(name, version)
 
 
 def read_meta(name: str, directory: Path) -> SkillMeta:
-    """`skill.md`'s front matter plus its prose (§5.1).
+    """`skill.md`'s front matter plus its prose (§5.1), parsed by P3-E's reader.
 
     **The prose IS the tool description** — there is no second copy of it anywhere, and
     the registrar reads this file rather than a field duplicated into `library.json`.
-    A minimal front-matter reader on purpose: this is a `key: value` block written by
-    the harness for a human to read, not YAML, and pulling in a parser for it would add
-    a dependency to the one script that must be runnable beside a shard.
+    This function stays as the name the gate and `scripts/skill_promote.py` call, and
+    delegates: `anima_agent/skills/library.py` is where a `skill.md` is read, because
+    a front matter parsed in two places is a front matter that will be parsed two
+    different ways (`kb/tools.py:17-19`, one level down).
     """
-    md = directory / "skill.md"
-    if not md.exists():
-        return SkillMeta(name=name, description=f"{name} (no skill.md beside it)")
-    text = md.read_text(encoding="utf-8")
-    front: dict[str, str] = {}
-    body = text
-    if text.startswith("---"):
-        _, _, rest = text.partition("---\n")
-        block, _, body = rest.partition("---\n")
-        for line in block.splitlines():
-            key, sep, value = line.partition(":")
-            if sep:
-                front[key.strip()] = value.strip()
-    args = tuple(
-        SkillArg(name=a.strip(), type="serial")
-        for a in front.get("args", "").strip("[] ").split(",") if a.strip())
-    return SkillMeta(name=front.get("name", name), description=body.strip(),
-                     args=args, version=int(front.get("version", "1") or 1),
-                     extra={k: v for k, v in front.items() if k not in ("name", "version")})
+    return library_mod.read_skill_md(name, directory)
 
 
 def build(source: str, meta: SkillMeta) -> Any:

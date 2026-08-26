@@ -33,9 +33,9 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable
 
 #: The closed vocabulary, out of `controller/b4.py:300-302`'s `REDO_KINDS` and no wider.
 #: §1.3: three of these are the three shapes the B4 verdict can already PROVE the day

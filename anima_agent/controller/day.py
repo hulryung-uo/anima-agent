@@ -38,6 +38,7 @@ it does not tell the model what to do about what woke it.
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
@@ -53,6 +54,7 @@ from ..anima2.constants import (
     RESURRECTION_TITLE_CLILOC,
 )
 from ..body.loop import BodyLoop, Event
+from ..skills.steps import SKILL_STEPS_FILE
 from ..obs.report import DayStatus
 from ..tools.v0 import make_report_fn
 from ..watchers import WatcherBoard
@@ -1563,7 +1565,7 @@ def run(
         if resume is not None:
             # C15: the same run directory, so the k-th `mcp__uo__*` tool use is still
             # `tool_call_idx` k after a restart and the join rule in
-            # `llm/claude_sdk.py:668` holds across both segments. Seeding the counter
+            # `llm/claude_sdk.py:907` holds across both segments. Seeding the counter
             # is what makes a new column on `tool_calls.jsonl` unnecessary.
             runner.tool_call_idx = int(resume.tool_call_idx)
         controller.runner = runner
@@ -1732,7 +1734,71 @@ def _close_reflection(controller, meta: dict, log: Any = None) -> None:
             meta["memory"] = block
         except Exception:  # noqa: BLE001
             pass
+    _fold_skills(log, meta)
     meta["side_cost_usd"] = round(float(getattr(controller, "side_cost_usd", 0.0)), 6)
+
+
+def _fold_skills(log, meta: dict) -> None:
+    """PHASE3-IMPL §5.3's day condition, closed out at the end of the day (§12 R12).
+
+    D21 is why this merges into what is ON DISK. `scripts/run_day.py` writes
+    `skills.exposed` before the model runs — that is the day's condition, and asserting
+    it before the run is the same discipline §12 R11 put on `memory.at_start` — and
+    `RunLogger.meta` merges only at the top level, so a block rebuilt here would replace
+    that write wholesale and take `exposed` with it. R12 names exactly this failure.
+
+    What gets added is the reading: how many times each exposed skill was called and how
+    many of those the HARNESS called `done` (§2.6 makes the runtime compute a skill's
+    `outcome_kind` from its primitives, so this is not the skill's claim about itself),
+    plus how many primitives ran inside skills. `library.json` is not touched — folding
+    the counters into the index is a nightly step (`scripts/curriculum.py --fold`), and
+    a day that wrote to a committed file while it ran would make every run dirty.
+    """
+    if log is None:
+        return
+    try:
+        on_disk = dict(log.read_meta().get("skills") or {})
+    except Exception:  # noqa: BLE001 - a day never fails on its own bookkeeping
+        return
+    if not on_disk:
+        return
+    block = dict(on_disk)
+    block.update(meta.get("skills") or {})
+    exposed = {str(ref).split("@")[0] for ref in block.get("exposed") or ()}
+    calls: dict[str, dict] = {}
+    try:
+        for row in _read_rows(log.tool_calls_path):
+            name = str(row.get("tool_name") or "")
+            if name not in exposed:
+                continue
+            seen = calls.setdefault(name, {"calls": 0, "done": 0})
+            seen["calls"] += 1
+            seen["done"] += int(row.get("outcome_kind") == "done")
+        steps = _read_rows(log.path(SKILL_STEPS_FILE))
+    except Exception:  # noqa: BLE001
+        steps = []
+    block["at_end"] = {
+        "calls": calls,
+        # §9.1's whole point as one number a reader can check against `pairs.jsonl`:
+        # this many (observation -> tool call) pairs would have been LOST had the
+        # primitives inside skills gone unrecorded (§13 C11).
+        "steps": len(steps),
+    }
+    meta["skills"] = block
+
+
+def _read_rows(path) -> list[dict]:
+    target = Path(path)
+    if not target.exists():
+        return []
+    out = []
+    for line in target.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return out
 
 
 #: §3.3. Top-level fields that are the SUM over segments rather than the last

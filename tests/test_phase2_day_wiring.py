@@ -406,3 +406,48 @@ def test_the_opening_memory_reading_survives_the_closing_write(tmp_path):
     assert block["at_start"]["files"] == 4
     assert block["arm"] == "fresh"
     assert block["at_end"]["lessons"] >= 1, "and what it closed with, beside it"
+
+
+# --- PHASE3-IMPL §12 R12: the skills block survives the same way ----------------------
+
+def test_the_opening_skills_reading_survives_the_closing_write(tmp_path):
+    """R12, which names D21 as the shape it is guarding against.
+
+    §5.3's exposure is the day's OTHER condition — which six skills the model could see
+    — and `scripts/run_day.py` writes it before the model runs for the same reason the
+    memory block is written then. If `controller/day.py` rebuilt the block at the end
+    instead of merging into what is on disk, `meta.skills.exposed` would come out null
+    and no reader could tell a day that carried six skills from a day that carried none.
+
+    So: write the opening block, run a day, and demand both halves afterwards. The day
+    called no skill, and `at_end.calls` being empty is a reading rather than a silence —
+    the skills were exposed and the model did not use them.
+    """
+    log = WatchingLogger.create(tmp_path / "runs", "mock_day")
+    log.meta({"skills": {"enabled": True, "arm": "library.json",
+                         "exposed": ["gear_up@2", "bank_all@1"],
+                         "exposed_max": 6, "tool_total_max": 32,
+                         "registered": 2, "retired": 0,
+                         "refused": ["refused: hunt_one@1 was promoted today"]}})
+
+    scenario = mock_day.scenario(day_ticks=40, ettins=1, seed=7, max_turns=20)
+    from anima_agent.tools.v2 import TOOLS_V2
+
+    run = day_mod.run(scenario, Script(SCRIPT), log=log, tools=TOOLS_V2,
+                      idle_wake_ticks=8)
+
+    block = run.meta["skills"]
+    assert block["exposed"] == ["gear_up@2", "bank_all@1"], "the day's own condition"
+    assert block["refused"] == ["refused: hunt_one@1 was promoted today"]
+    assert block["exposed_max"] == 6 and block["tool_total_max"] == 32
+    assert block["at_end"]["calls"] == {}, "exposed and never called is a reading"
+    assert block["at_end"]["steps"] == 0
+
+
+def test_a_day_with_no_skills_block_grows_none(tmp_path):
+    """A Phase 2 day is byte-comparable with the five B1 days (§0.2), and a `skills`
+    key that appeared on every mock day would break that the same way a `memory` key
+    would."""
+    run, _log, _store, _reflector, _backend = run_scripted(tmp_path, memory=False)
+
+    assert "skills" not in run.meta

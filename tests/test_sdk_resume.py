@@ -5,7 +5,7 @@ anything if the control actually works — a "control arm" that cannot open a se
 not a ceiling, it is a broken experiment — and it only works if it survives the four
 things this session does that a plain SDK session does not: `tools=[]`,
 `setting_sources=[]`, `strict_mcp_config=True`, and one in-process MCP server whose
-exact tool list the init assertion demands back (`llm/claude_sdk.py:627-647`).
+exact tool list the init assertion demands back (`llm/claude_sdk.py:862-882`).
 
 So this runs the round trip and writes down what came back. **It asserts the harness,
 not the answer.** Three things it does assert, because §3 depends on each:
