@@ -328,6 +328,72 @@ def test_the_cli_says_out_loud_when_a_run_was_the_harnesss_fault(tmp_path):
     assert "do not count as model failures" in done.stdout
 
 
+# --- (m): reflection fell back, so a template wrote the day's lessons (§8.5) -----------
+
+
+def day_meta(**reflect) -> dict:
+    """A clean day's `meta.json`, with a `reflect` block a test can bend.
+
+    Clean matters here: (m) is the only check in the list that is about WHO wrote
+    something rather than about what happened, so every one of these has to be built on
+    a day that no other check would fire on — otherwise "the classifier caught it" would
+    not be a statement about (m).
+    """
+    meta = {"day": {"deaths": 0, "kills": 4, "reflex_fired": {}, "spent_usd": 1.2,
+                    "banked": 1466, "ticks": 1200, "day_ticks": 1200, "wakes": 2,
+                    "cost_thresholds": [6.0, 8.0, 10.0]},
+            "stop": "day_over",
+            "verdict": {"b1_passed": True, "banked": 1466}}
+    if reflect:
+        meta["reflect"] = reflect
+    return meta
+
+
+def test_m_catches_a_day_whose_lessons_a_heuristic_wrote():
+    """P2-D's completion criterion, from the classifier's end: a fallback fired, so the
+    day is a memory-layer defect and not a model result (§2.5 (3), §8.5)."""
+    meta = day_meta(enabled=True, fired=3, fallbacks=1)
+    findings = classify_mod.classify_day(meta)
+    assert checks(findings) == ["m"]
+    detail = findings[0].detail
+    assert "1 of 3" in detail and "reflect-fallback" in detail
+
+
+def test_m_is_quiet_on_a_day_where_the_model_wrote_every_lesson():
+    assert classify_mod.classify_day(day_meta(enabled=True, fired=3, fallbacks=0)) == []
+
+
+def test_m_is_quiet_when_reflection_was_switched_off():
+    """§13 C20: `--memory none` turns L3 off, and a day that never reflected has no
+    fallbacks by construction. Reading `fallbacks` without reading `enabled` first would
+    be harmless here and wrong the moment a stale block is left in `meta.json`."""
+    meta = day_meta(enabled=False, fired=0, fallbacks=2)
+    assert classify_mod.classify_day(meta) == []
+
+
+def test_m_is_quiet_on_a_day_that_had_no_reflect_block_at_all():
+    """Every Phase 0 and Phase 1 run is this shape, and none of them is a defect."""
+    assert classify_mod.classify_day(day_meta()) == []
+
+
+def test_m_does_not_change_what_the_other_checks_say():
+    meta = day_meta(enabled=True, fired=2, fallbacks=1)
+    meta["day"]["deaths"] = 1
+    meta["day"]["reflex_fired"] = {"survive": 2}
+    assert checks(classify_mod.classify_day(meta)) == ["g", "m"]
+
+
+def test_m_makes_the_day_a_harness_result_end_to_end(tmp_path):
+    run_dir = tmp_path / "warrior_day-20260826-000000"
+    run_dir.mkdir()
+    (run_dir / "meta.json").write_text(json.dumps(
+        day_meta(enabled=True, fired=2, fallbacks=1)))
+    result = classify_mod.classify_run(run_dir)
+    assert result.checks_hit == ["m"]
+    assert result.verdict_class == "harness"
+    assert "m" in classify_mod.CATEGORIES
+
+
 def test_the_cli_rejects_something_that_is_not_a_run_directory(tmp_path):
     done = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "classify.py"), str(tmp_path / "nope")],

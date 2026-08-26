@@ -34,6 +34,15 @@ rows because none of them is about a tool call:
     (k) the two verdicts of §8.4 disagree -> transport/fixture
     (l) bridge_restarts > 0 -> transport; read together with (e) if the value fell
 
+PHASE2-IMPL §8.5 adds one more, and it is the only check that is about who WROTE
+something rather than about what happened:
+
+    (m) reflection was on and fell back to the heuristic at least once -> the memory
+        layer is the defect, not the model: what reached `lessons/` that day was
+        written by a template. anima2 found this out in forensics months later
+        (`AUDIT-2026-07-29.md:119-121`); §2.5 makes the machine say it on the day. It
+        does not break B6's pair — it marks it for a re-run
+
     python scripts/classify.py runs/mock_bank-20260825-141203
     python scripts/classify.py runs/*/ --json
 """
@@ -70,6 +79,7 @@ CATEGORIES = {
     "j": "cost — the day stopped on the budget, so it did not finish",
     "k": "transport/fixture — §8.4's two verdicts disagree",
     "l": "transport — the bridge restarted during the day",
+    "m": "memory — reflection fell back to the heuristic, so a template wrote the day's lessons",
 }
 
 #: (g)/(h): the reflexes whose job is to keep the character alive. `recover_death` and
@@ -326,6 +336,19 @@ def classify_day(meta: dict, judge2: dict | None = None) -> list[Finding]:
         findings.append(Finding("l", None, None,
                                 f"{restarts} bridge restart(s) — read with (e) if the "
                                 f"banked value fell"))
+
+    # (m): §2.5's third layer, read as a day-level verdict. `enabled` is looked at
+    # FIRST and on purpose (§13 C20): `--memory none` turns reflection off, and a day
+    # that never reflected has no fallbacks by construction — firing on it would make
+    # every B1 regression run a memory defect.
+    reflect = meta.get("reflect") or day.get("reflect") or {}
+    if reflect.get("enabled") and int(reflect.get("fallbacks") or 0):
+        fired = int(reflect.get("fired") or 0)
+        findings.append(Finding(
+            "m", None, None,
+            f"{reflect['fallbacks']} of {fired} reflection(s) fell back to the "
+            f"heuristic — the lessons written today carry author reflect-fallback, "
+            f"not the model's. §8.5: record it, keep the pair, re-run the day"))
     return findings
 
 
