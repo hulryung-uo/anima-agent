@@ -326,8 +326,7 @@ def restart_scenario(args, log, state, prior):
     return scenario, b1
 
 
-def make_precheck(state, store, restart_meta: dict, run_dir: Path, *,
-                  expect_bridge: bool = True):
+def make_precheck(state, store, b1, run_dir: Path, *, expect_bridge: bool = True):
     """§8.2's eight rows, run after `attach` and before the model (see `day.run`).
 
     Everything it needs is a value somebody else already read: `restart_check` itself
@@ -341,6 +340,16 @@ def make_precheck(state, store, restart_meta: dict, run_dir: Path, *,
         return None
 
     def precheck(loop, controller, attached) -> dict:
+        # D17. Read HERE and not at construction time. `restart_scenario` hands `b1` an
+        # empty dict that `make_body` fills in place, and `make_body` does not run until
+        # `day.run` stages the pocket — which is after this closure was built. Worse,
+        # the old spelling was `getattr(b1, "restart_meta", {}) or {}`, and an empty
+        # dict is FALSY: `{} or {}` is the second `{}`, a different object, so the
+        # precheck held a copy that nothing would ever update. §8.2's `bridge` row
+        # therefore looked for `map data loaded` in an empty string and failed three
+        # live restarts in a row whose logs all contained it.
+        restart_meta = getattr(b1, "restart_meta", None)
+        restart_meta = {} if restart_meta is None else restart_meta
         snapshot = loop.snapshot()
         obs = getattr(snapshot, "obs", None)
         verdict = bank_deposit(obs, min_gold=0) if obs is not None else None
@@ -634,9 +643,7 @@ def main(argv: list[str] | None = None) -> int:
                       resume=state, snapshot_ticks=args.snapshot_ticks,
                       seg=0 if state is None else int(state.seg) + 1,
                       memory=store, reflect=reflector,
-                      precheck=make_precheck(state, store,
-                                             getattr(b1, "restart_meta", {}) or {},
-                                             Path(log.run_dir),
+                      precheck=make_precheck(state, store, b1, Path(log.run_dir),
                                              expect_bridge=b1 is not None),
                       extra_meta=_restart_meta(args, state, b1))
     wall = time.time() - t0
