@@ -2224,3 +2224,262 @@ seeding `spent_usd` correct rather than a double count.
 D23's direction is the one to remember: a classifier that is wrong in the model's favour
 deletes the results the project is trying to collect. B1's two (a) findings were re-checked
 and still fire — those were D8's death race, fixed at the tool by P2-E, not here.
+
+---
+
+# B7 · B8 · B2-solo · R-B — pre-registration, 2026-08-27
+
+PHASE3-IMPL §0.3, §1.2, §7, §8. **Written and committed before the first Phase 3 run**,
+with no `b7-*`, `b8-*`, `rb-*` or `gate-*` run directory in the tree; the git history is
+the evidence, as it was for M, S, P, B1 and for B4·B5·B6 (`daecf44`).
+
+Phase 2's pre-registration opened by saying that a benchmark whose effect is smaller than
+its own noise is not a benchmark unless the noise is written down first. B6 then died at
+exactly that line and the sentence it published — `underpowered — two pairs that cannot
+tell a consistent direction from variance` — is the sentence this registration inherits.
+Phase 3 changes one thing about the discipline and one only: **the noise band is no longer
+an argument, it is 14 measured days**, and the pass line is placed outside it before any
+arm runs.
+
+## 0. The pass line moves, and this is where it moves
+
+PLAN §9's second Phase 3 pass condition — "**B2 포지 페어를 손 코드 없이 재현(1000g+)**" —
+is replaced by **B7** (§3 below). PHASE3-IMPL §0.3 carries the argument; the three facts it
+rests on are repeated here because a registration that points at a file is a registration
+that can be edited afterwards without a diff anyone reads.
+
+| # | fact | evidence, and it is a `file:line` and not a run |
+|---|---|---|
+| 1 | **B2 is a two-character benchmark, and PLAN itself put multi-character in Phase 4** | `../anima2/anima2/village.py:2541-2566` opens two accounts, two bridges, two characters. PLAN §9 lists 다중 캐릭터 under *Phase 4*; PLAN §8 caps the shard at ~3 concurrent agents and says village work is Phase 4 |
+| 2 | **Exactly one primitive is missing, and it is crafting** | mining is `Use` + `TargetGround` (`../anima2/anima2/skills/harvest.py:15`) and we have both (`tools/v0.py:418`, `tools/v1.py:258-273`). Crafting is `GumpResponse` (`../anima2/anima2/skills/craft.py:24`, buttons at `:80-84`) and no tool of ours sends one |
+| 3 | **`MockBody` cannot mime mining or crafting**, so stage 1 of the three-stage ladder (§4.1) has no ground to stand on for B2 | PLAN §5 said so before Phase 1; Phase 1 added combat only (`mock_ext.py::CombatMockBody`) |
+
+**Why this is not fitting the line to the data.** None of the three came out of a run —
+they are all file reads, and the runs have not happened. The same procedure was applied
+once before at PHASE2-IMPL §7.1, when PLAN's "OBSERVATIONS.md 의 12종" turned out to be 7
+in the file and a benchmark was standing on a wrong number. And **B7 is the harder test**:
+B2 asks a binary question (did a new economy get reached), B7 asks a quantitative one (did
+it improve past 14 days of measured variance), which is the question B6 died on.
+
+**What replaces it, exactly:**
+
+| | PLAN §9 as written | registered here |
+|---|---|---|
+| pass 1 | LLM-authored skill passes the live gate, is registered, and L2 retrieves/uses it the next day | **unchanged.** §4 below — **B8** |
+| pass 2 | reproduce the B2 forge pair with no hand code (1000g+) | **replaced.** §3 below — **B7**: on the warrior day that has 14 days of baseline, does an authored skill cut turns *outside the measured band* |
+| extra | — | **B2-solo (attempt, not a gate)**: §5 below. Recorded as reached or not reached, with no pass condition |
+
+## 1. Runs, and the ceiling
+
+**At most 22 live days, re-runs included.** Past that this task stops and asks. That is
+B1's "at most six" (`RUNS.md:933-938`) and Phase 2's "at most ten" at Phase 3's scale.
+
+| | runs | live-day equivalents | pass |
+|---|---|---|---|
+| **reflex gates** (§6) | 3 forced-state runs, 300 ticks each | 0.75 | one predicate each |
+| **compaction gate** (§7) | 1 live day, `--autocompact 60000` | 1 | ≥1 compaction |
+| **R-B pairs** (§2) | 2 pairs × (D1, D2) | 4 | §2's (1) and (2) |
+| **skill live gates** (§4.2 of the spec) | ≤6 × 300 ticks | 1.5 | 3/3 per promoted skill |
+| **B7** | 3 arms × 3 days | 9 | §3 |
+| **B8** | inside B7's `authored` arm | — | §4 |
+| **B2-solo** | 1 × 1800 ticks | 1.5 | none — recorded only |
+| | | **≈ 17.75 planned, ≈ 4 spare** | |
+
+**Ordering is registered, not chosen later** (PHASE3-IMPL §11's P3-F row): reflex gates →
+compaction gate → R-B pairs → authoring night → skill live gates → B7 → B2-solo. **R-B and
+B7 are never changed on the same day**: R-B moves where memory is carried, B7 moves the
+tool set, and one day with both moved has two causes for one difference (PHASE2-IMPL §13
+C13). B7's three arms all run on whatever R-B state the §2 result settles on.
+
+## 2. R-B — where top-k is carried
+
+The registered repair (`RUNS.md`, B6 §3.1) was **not** "a prompt sentence telling the model
+to call `recall`"; it was a re-examination of where top-k is carried, and that is an
+experiment change that gets its own registration. This is it.
+
+**What changes.** `tools/v0.py::make_report_fn` gains `memory=` and `memory_in_report=`,
+both off by default, and `controller/day.py` passes them when the day is run with the new
+`--memory-in-report` flag. Turned on, a `[you wrote]` block is appended **after** the
+rendered report — the report renderer is not touched and `test_report_v2.py`'s snapshot
+that `[you wrote]` never appears *in a report* still holds — under three mechanical
+conditions: the call ended in `MEMORY_IN_REPORT_KINDS` (`{blocked, timeout, no_offer,
+bounced, refused, no_change}`), the top-k set differs from the one carried last time, and
+at most `MEMORY_IN_REPORT_MAX = 8` in a day.
+
+**Pass (= this repair may be said to have had an effect).** Same-fixture pairs (D1
+`--memory fresh` → D2), **≥2 pairs**, R-B on:
+
+1. `memory_reached_messages(D2) ≥ 8` — **the plumbing actually reached.** B6 measured 2.
+2. **and** `tool_calls(D2) ≤ tool_calls(D1)` **or** `banked(D2) ≥ banked(D1)`, with
+   `deaths == 0` on both days. B6 §8.5's OR clause, unchanged.
+
+**Registered prediction**: `memory_reached_messages` rises to **8–12**. **`tool_calls` does
+not fall.** The reason that prediction is written down rather than hoped past is that B6
+already made the optimistic one and was wrong, and no better ground exists today than
+existed then.
+
+**Falsification, split into three before the runs:**
+
+- **(1) fails** → plumbing defect, not a model result. Re-run. `classify.py`'s check **(o)**
+  fires mechanically on any day with `meta.memory.reached_messages < 3`.
+- **(1) passes and (2) fails** → **that is the answer: memory reached and was not used.**
+  R-B is *not* reverted (reaching is §5.3's premise), and the justification for exposing the
+  skill library at the report rather than at the wake disappears — §5.3 shrinks to
+  "exposed as tools only".
+- **inside B1's band** (±20% tool calls, ±20% banked) → **B6's sentence verbatim**:
+  `underpowered — two pairs that cannot tell a consistent direction from variance`. No new
+  sentence is invented for it.
+
+## 3. B7 — skill effect (this is the pass line)
+
+**Three arms**, all on `warrior_day` / `stage_warrior` / 1200 ticks / 2 prey /
+`claude-opus-5` `effort=medium` / `SYSTEM_PROMPT_DAY_MIND` **byte for byte** — no sentence
+about skills is added to the prompt, because a skill is a tool and tools introduce
+themselves. Adding one would turn B7 into an instruction-following test, which is the same
+refusal B6 made of "tell the model to call `recall`".
+
+| arm | what | why it is in the design |
+|---|---|---|
+| `none` | no skills, Phase 2's surface | **baseline**, run concurrently even though 14 days of history exist, because `tools_sha` differs |
+| `hand` | `gear_up` / `hunt_one` / `bank_all` written by **us** in the DSL | **ceiling.** Do skills help at all |
+| `authored` | the same three tasks written by §3's loop | **the claim.** Does the authoring loop work |
+
+`hand` is the most important arm: comparing `authored` to `none` alone cannot separate
+"skills helped" from "the authoring loop worked". Same position and same argument as B4's
+`resume` control.
+
+**Pass — all four:**
+
+1. `turns(authored) ≤ 0.66 × mean turns(none)`, on **≥2 of 3 days**;
+2. `deaths == 0` and `stop == "day_over"` on those days;
+3. `banked(authored)` inside B1's band (1926 ± 20% = **1541–2311**) or above it;
+4. `class == ["model"]` from `scripts/classify.py`.
+
+**Why −34% and not ±20%.** B1's 5 days plus B4/B6's 9 = **14 days**, turns 32–65,
+mean 48.4; the minimum is −34% of the mean and the maximum +34%. That is this fixture's
+*measured* noise, and B6 died precisely inside it. So the threshold is placed at the edge
+of the noise and the requirement is to beat it: `≤ 0.66 ×` = 32.0 turns.
+
+**Registered prediction, by arithmetic** (PHASE3-IMPL §0.2's per-day call counts):
+`gear_up` −6 turns, `bank_all` −8, `hunt_one` −13, total **−27 tool calls ≈ −24 turns**, so
+`turns(authored)` lands at **24–32** and passes the 32.0 threshold **narrowly**. The
+narrowness is registered now: half the prediction is `hunt_one`, and `hunt_one` is the most
+uncertain of the three (an `attack` averages 16.8 s against a 150-tick cap, and *which*
+target to hit is a decision, so `hunt_one(serial)` takes the target as an argument).
+
+**Falsification, in four branches:**
+
+| result | reading |
+|---|---|
+| `authored ≈ hand ≈ none` | **skills do not work, the authoring loop is not the problem.** PLAN §9's falsification applies: shelve the loop, go back to fixed tool expansion |
+| `hand < none` and `authored ≈ none` | **skills work, the authoring loop does not.** §3 is re-examined; the `retired` list is where the answer lives |
+| `authored ≈ hand < none` | **pass**, and the equality of the two arms means model-written code is as good as ours |
+| difference inside ±34% | **B6's sentence**: `underpowered — three days that cannot tell a consistent direction from variance` |
+
+**The trap, registered before it can be explained away** (§13 C16): turns falling from 48
+to 24 does not shorten the day — it is still 1200 ticks, and the character may hunt more or
+idle. So **the pass is judged on turns only**; `banked` need only be in band, and
+`prey_spawned` / `prey_skipped_not_ready` / `prey_cycles` are read to separate "nothing left
+to kill" from "stopped trying". The former is a confirmed ceiling and is itself a result.
+
+## 4. B8 — the authoring loop (PLAN §9's first clause, unchanged)
+
+**Definition**: a skill the LLM wrote passes the three stages, is registered, and **the next
+day** L2 retrieves or calls it.
+
+**Pass**: **≥1** authored skill promoted, and **≥1** row bearing its name in the next day's
+`tool_calls.jsonl`.
+
+**Measured**: attempts · `MAX_ITER` exhaustions · AST rejections with rule names · pass rate
+at each of stages 1/2/3 · wall-clock and cost to promotion · next-day call count and
+`done_rate` for that skill.
+
+**Registered prediction**: **`gear_up` passes and `hunt_one` fails on the first attempt** —
+`gear_up` is the same 7 steps on all 14 days with zero decisions in it, while `hunt_one`
+branches on whether `attack` came back `killed` / `blocked` / `interrupted`. **Two of three
+promoted is a pass.**
+
+**Falsification**: all three dying at stage 1 means **the DSL failed to give the
+expressiveness**, which is not a model result (`Failed(dsl)`). What gets written down then
+is *which rule* they hit. **The DSL is not widened mid-benchmark** — same refusal as B4's
+"amending the table after each failure is fitting the rule to the data".
+
+## 5. B2-solo — an attempt, not a gate
+
+**Definition**: one character mines the Minoc ridge (`GmControl.setup_miner`,
+`anima_agent/anima2/control.py:366-369` — `Mining 35`, two picks, `(2567, 493)`, already
+wired), smelts, crafts at the forge gump, and sells. 1800 ticks.
+
+**Needs three things** and says so in advance: `gump_reply`, `MockBody` mining/smelting/
+crafting, and Minoc staging. **If any is missing, the recorded result is "not attempted,
+because X",** and that is a complete result.
+
+**Recorded, and nothing else**: was it reached (ore mined > 0, items crafted > 0, gold sold
+> 0), and what blocked each stage. **There is no pass condition.** It is written here again
+so that this paragraph cannot quietly change after the numbers exist. anima2's 1138 / 1448 /
+1553 are **not** compared against, because those runs had a delivery leg between two
+characters and this one has one character.
+
+## 6. The three reflex gates — forced state, not benchmarks
+
+Across **all 96 runs in this repo**, `meta.day.reflex_fired` totals `{"stuck": 54,
+"survive": 16}`. `recover_death`, `cure` and `reconnect` have never fired — **not even on
+the mock**. PHASE2-IMPL §0.1 recorded "0 live"; the true number is 0 anywhere.
+
+The form of the answer is anima2's `live_frame_overdue_gate.py`: **force the state, then
+watch whether one code path runs.** Three gates, each with one predicate:
+
+| gate | how the state is forced | predicate |
+|---|---|---|
+| `scripts/gate_death.py` | GM `[Kill` on the character, after staging | `recover_death` fires, the resurrection gump is answered, `player.dead` goes down, and the day continues |
+| `scripts/gate_cure.py` | GM poisons the character (`[Set Poisoned` / a poisoning spawn) | `cure` fires and `poisoned` goes down |
+| `scripts/gate_reconnect.py` | `SIGKILL` **the bridge process only**, leaving ours alive | `ResilientIpcBody` reconnects, `reconnect` fires, sensing is invalidated. **This is exactly what B4 could not do** — B4 killed our process, and then there is no process left for a reflex to run in |
+
+**These are not benchmarks.** Own run directory (`runs/gate-…`), `phase: "gate"` in
+`gm_commands.jsonl`, and they count toward no pass line — because §3.5's trust boundary
+forbids the GM touching the character mid-day, and mixing a gate into a benchmark day
+breaks that boundary (§12 R6).
+
+**What is gained and what is not, stated now.** Gained: the first evidence that the three
+paths run at all, and a wall-clock for each. **Not gained: any evidence that they arise
+naturally.** Nobody died and nothing used poison in five live days; a gate cannot change
+that, it is a property of the fixture, and changing the fixture would be redefining B1.
+**Half the debt is paid, and only half.**
+
+## 7. The compaction gate
+
+`--autocompact 60000` for one live day — 40% of B1's maximum observed 148,591 tokens, so it
+must trigger mid-day. Four things are checked, and **whatever the answer is, it is written
+down**:
+
+1. the `PreCompact` hook fires and `meta.day.compactions_hook ≥ 1`;
+2. the heuristic (`_settle_compaction`) and the hook **agree** (`compaction_disagreement == 0`);
+3. re-injection runs — `day.jsonl` carries `reinjected: ["goal","identity","lessons:3"]`;
+4. whether `COMPACT_KEEP`'s `customInstructions` **took**. This is the one that has stood
+   unmeasured: the SDK has no `PreCompact` member on `HookSpecificOutput`, so the code says
+   "forwarded verbatim, and not depended on". If the bank-box serial and the goal survive
+   into the first report after the compaction, it took; if not, it did not.
+
+**Benchmark days do not get the threshold changed.** That would be an experiment change,
+and B7's three arms all run on the CLI default.
+
+## 8. Mechanical classification
+
+Every day is classified by `scripts/classify.py` before it is read, exactly as in Phase 2.
+Check **(o)** is Phase 3's addition and it is R-B's own plumbing check: a day with memory
+enabled that reached fewer than **3** messages is `harness`, is re-run, and **is not read as
+a result about memory**. Three is the floor and not R-B's pass line, which is 8: a day that
+carried an opening block and one wake is Phase 2's ordinary behaviour, and (o) fires only
+when even that did not happen.
+
+## 9. What gets written down whatever happens
+
+- every run directory, its tag, its `class`, and the classification's finding letters;
+- the four gate results **including the ones that fail**, since a gate that cannot force its
+  own state is a finding about the harness and not about the reflex;
+- for B7: turns / tool calls / banked / deaths / `prey_*` per arm per day, and the band
+  comparison stated as a number rather than as a word;
+- for B8: the authoring ledger — attempts, rejections with rule names, stage pass rates,
+  cost;
+- for B2-solo: reached or not reached, and what blocked;
+- every harness defect found, numbered on from D23.
