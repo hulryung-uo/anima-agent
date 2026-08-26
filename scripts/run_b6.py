@@ -94,7 +94,19 @@ def read(run_dir: Path) -> dict:
                 if t.strip()] if (run_dir / "memory.jsonl").exists() else []
     day_rows = [json.loads(t) for t in
                 (run_dir / "day.jsonl").read_text().splitlines() if t.strip()]
-    recalls = [r for r in mem_rows if r.get("op") == "recall"]
+    # `memory.jsonl`'s `recall` op covers three different readers and the `why` field is
+    # what tells them apart: `recall` is the MODEL's tool call, `topk:*` is the harness
+    # putting `[you wrote]` in a message (§5.2), and `reflect` is L3 reading the store.
+    # Counting them together answers §8.5's central question wrong — "did D2 call
+    # recall?" became "yes, four times" when the model had called it zero times.
+    recalls = [r for r in mem_rows if r.get("op") == "recall"
+               and (r.get("why") or "recall") == "recall"]
+    delivered = [r for r in mem_rows if str(r.get("why") or "").startswith("topk:")]
+    model_calls = [json.loads(t) for t in
+                   (run_dir / "tool_calls.jsonl").read_text().splitlines()
+                   if t.strip()] if (run_dir / "tool_calls.jsonl").exists() else []
+    mind = ("recall", "remember", "set_goal", "goal_done", "wiki_search", "wiki_read")
+    by_verb = {v: sum(1 for c in model_calls if c.get("tool_name") == v) for v in mind}
     return {
         "run_id": meta.get("run_id"),
         "tag": meta.get("tag"),
@@ -120,9 +132,17 @@ def read(run_dir: Path) -> dict:
                      "lessons_written", "dropped_no_evidence", "joined", "waited_s",
                      "cost_usd", "reasons")},
         # The two questions §8.5's OR cannot answer, off the files and not the transcript.
-        "recall_calls": len(recalls),
+        # DID THE MODEL GO AND LOOK: its own `recall` calls, from `tool_calls.jsonl`.
+        "mind_calls": by_verb,
+        "recall_calls": by_verb["recall"],
         "recall_hits": sum(int(r.get("hits") or 0) for r in recalls),
-        "wakes_with_memory": sum(1 for r in day_rows if r.get("reinjected")),
+        # DID MEMORY REACH THE PROMPT ANYWAY: every `[you wrote]` block the harness
+        # actually rendered, with what it carried. This is §2.5's question, and it is a
+        # different one from the above — memory can arrive without being asked for.
+        "memory_delivered": len(delivered),
+        "memory_delivered_detail": [
+            {"why": r.get("why"), "hits": r.get("hits"), "paths": r.get("hit_paths")}
+            for r in delivered],
         "reinjected": [r.get("reinjected") for r in day_rows if r.get("reinjected")],
         "class": classify_mod.classify_run(run_dir).checks_hit or ["model"],
         "judge2": meta.get("judge2"),
@@ -246,8 +266,10 @@ def main(argv: list[str] | None = None) -> int:
           f"inside_band={v['banked']['inside_band']})")
     print(f"  deaths      {v['deaths']}")
     print(f"  passed      {v['passed']}   inside_band {v['inside_band']}")
-    print(f"  D2 recall   {d2['recall_calls']} call(s), {d2['recall_hits']} hit(s) · "
-          f"{d2['wakes_with_memory']} wake(s) carried memory")
+    print(f"  D2 recall   {d2['recall_calls']} model call(s) · mind verbs "
+          f"{ {k: v for k, v in d2['mind_calls'].items() if v} }")
+    print(f"  D2 memory   delivered into {d2['memory_delivered']} message(s): "
+          f"{[ (x['why'], x['hits']) for x in d2['memory_delivered_detail'] ]}")
     print(f"  class       d1={d1['class']} d2={d2['class']}")
     return 0 if v["passed"] else 1
 

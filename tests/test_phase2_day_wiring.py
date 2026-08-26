@@ -372,3 +372,37 @@ def test_meta_json_carries_the_staging_keys_before_the_day_ends(tmp_path):
     final = log.read_meta()
     assert final["run_id"] == written["run_id"]
     assert "verdict" in final and "day" in final
+
+
+def test_the_opening_memory_reading_survives_the_closing_write(tmp_path):
+    """D21, found by the first B6 pair reporting `memory_at_start: null` on both days.
+
+    §12 R11 wants the day's opening file count next to its closing one, and the opening
+    one is written straight to `meta.json` before the model runs — that is the whole
+    point of it, an assertion made at the only moment it can honestly be made. But
+    `RunLogger.meta` merges at the TOP level only, so a `memory` block rebuilt at the
+    end from the in-process dict replaced the one on disk wholesale and took `at_start`
+    with it.
+
+    "D1 started with zero lessons" is the claim B6's entire design rests on, and it was
+    being deleted by the same day that made it.
+    """
+    log = WatchingLogger.create(tmp_path / "runs", "mock_day")
+    log.meta({"memory": {"enabled": True, "arm": "fresh",
+                         "at_start": {"lessons": 0, "files": 4, "bytes": 245}}})
+
+    store = MemoryStore(tmp_path / "memory" / "anima@test", "anima@test",
+                        run_id=log.run_id, log_path=log.path("memory.jsonl"))
+    store.set_identity("# Anima\nA warrior.\n")
+    scenario = mock_day.scenario(day_ticks=40, ettins=1, seed=7, max_turns=20)
+    from anima_agent.tools.v2 import TOOLS_V2
+
+    run = day_mod.run(scenario, Script(SCRIPT), log=log, tools=TOOLS_V2,
+                      idle_wake_ticks=8, memory=store,
+                      reflect=Reflector(store, Producer(), log=log, min_gap_ticks=0))
+
+    block = run.meta["memory"]
+    assert block["at_start"]["lessons"] == 0, "the assertion the day opened with"
+    assert block["at_start"]["files"] == 4
+    assert block["arm"] == "fresh"
+    assert block["at_end"]["lessons"] >= 1, "and what it closed with, beside it"

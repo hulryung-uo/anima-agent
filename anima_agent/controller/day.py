@@ -1606,7 +1606,7 @@ def run(
 
 def _finish_day(loop, controller, log, meta, started, *, result, verdict, baseline, body):
     """`meta.json` for a day: the episode's block, plus §8.3's."""
-    _close_reflection(controller, meta)
+    _close_reflection(controller, meta, log)
     rows = log.read_jsonl("tool_calls.jsonl")
     banked = [r.get("judge_value_after") for r in rows]
     running_max = max([v for v in banked if isinstance(v, int)]
@@ -1658,7 +1658,7 @@ def _finish_day(loop, controller, log, meta, started, *, result, verdict, baseli
                   running_max=running_max, log=log, meta=log.read_meta(), day=day_meta)
 
 
-def _close_reflection(controller, meta: dict) -> None:
+def _close_reflection(controller, meta: dict, log: Any = None) -> None:
     """§2.2 trigger 1, and the one reflection a day WAITS for (§2.4).
 
     Before `meta.json` is written and before the run directory stops being written to,
@@ -1684,7 +1684,19 @@ def _close_reflection(controller, meta: dict) -> None:
     store = getattr(controller, "memory", None)
     if store is not None and hasattr(store, "stat"):
         try:
+            # D21. The base is what is ON DISK, not what is in this dict. `run_day.py`
+            # writes `memory.at_start` straight to `meta.json` before the model runs —
+            # §12 R11's "assert the condition before the day starts" — and that write
+            # never touched the local `meta` here. `RunLogger.meta` merges at the TOP
+            # level only, so a `memory` block built from the local dict replaces the
+            # one on disk wholesale and takes `at_start` with it. The first B6 pair
+            # reported `memory_at_start: null` on both days, which is exactly the
+            # reading R11 exists to make.
             block = dict(meta.get("memory") or {})
+            if log is not None:
+                on_disk = dict((log.read_meta().get("memory") or {}))
+                on_disk.update(block)
+                block = on_disk
             block["at_end"] = store.stat()
             block["errors"] = int(getattr(controller, "memory_errors", 0) or 0)
             meta["memory"] = block
