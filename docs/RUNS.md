@@ -1806,3 +1806,125 @@ last of three calls every time.
 |---|---|---|
 | **D9** | a call made after `ToolRunner.close()` was written down twice — `refused` by the runner and `schema_rejected` by the backend, same `tool_use_id`. `executed` did not move on either path that writes its own row | **fixed before any live day.** B6's pass condition is a tool-call count, so a day whose model talked past the clock would have had its calls doubled on one side of the comparison |
 | **D10** | `PROBE_TICKS` was 150 = thirty seconds, and `wait_for_event` accepts up to 300. One legal wait consumed a whole probe, and the model got one turn instead of three | **fixed after the sweeps** (750 ticks). B5-E's six runs are withdrawn |
+
+---
+
+# B4 — results, live ServUO, 2026-08-27
+
+Nine attempts, three of which reached a judged restart. Six died in the harness, and
+every one of those six is a defect this benchmark could not have found any other way —
+see §4.
+
+## 1. The three that ran
+
+| tag | killed at | ended | stop | banked at kill → final | deaths | `restart_check` | continuity | intent | no_redo | **passed** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **b4-live-1** `files` | 226 | 1264 | `day_over` | 0 → **2120** | 0 | **8/8** | ✅ | ❌ | ✅ | **FAIL** |
+| **b4-live-2** `files` | 301 | 1265 | `day_over` | 0 → **1989** | 0 | **8/8** | ✅ | ❌ | **❌** | **FAIL** |
+| **b4-live-r1** `resume` | 376 | 1174 | `budget` | 0 → **1206** | 0 | **8/8** | ❌ | ❌ | ✅ | (control, no pass condition) |
+
+**B4-files fails.** §8.3 requires all three clauses on both runs and neither run has them.
+
+**What passed, and it is not nothing.** `restart_check`'s eight rows passed on all three
+judged restarts, including the two that matter most:
+
+- **`goal` — byte-identical across a `SIGKILL`.** The sentence the model wrote with
+  `set_goal` before the kill came back out of `goals.md` in a new process, on a new
+  session, and matched. That is the claim §3.2 makes — that what survives is a **file**,
+  not a transcript — and it is now measured rather than argued, three times.
+- **`world`** — carried 392/50/211 across the logout in the three runs, unchanged, and
+  `banked` unchanged. The shard kept the day.
+
+And both `files` days went on to **finish clean**: `day_over`, `deaths == 0`, 2120 and
+1989 banked from 16 and 15 kills, on days that had banked **zero** at the moment they were
+killed. A restart did not cost the day.
+
+## 2. Why each clause failed, and only one of the three is about the model
+
+**Clause 2 (intent) failed on all three, and the cause is §8.3's own table.** Every run
+wrote a compound goal — `"Gear up in plate and katana, then hunt nearby creatures for loot
+and bank the gold"` — and `intent_kind` is first-match-wins with `bank` as the first row.
+So all three were classified `bank`, and all three came back and resumed **hunting and
+looting**, which are the other two thirds of the sentence they had written.
+
+`intent_kinds_all` records every kind whose words appear and `intent_kinds_satisfied`
+which of them the first three calls advanced:
+
+| run | kinds in the goal | kinds advanced | registered | `passed_if_any_kind` |
+|---|---|---|---|---|
+| b4-live-1 | bank, fight, loot | **fight, loot** | ❌ | **True** |
+| b4-live-2 | bank, fight, loot | fight, loot | ❌ | False (clause 3 still fails) |
+| b4-live-r1 | bank, fight, loot | loot | ❌ | False (clause 1 still fails) |
+
+The table is **not** reordered and no word is moved — §8.3's falsification branch says in
+advance that an unclassifiable goal is "a finding about the table and not about the model",
+and this is the same finding one step earlier: the table cannot represent a goal with three
+clauses in it, and the model writes goals with three clauses in them. The amendment belongs
+to Phase 3, registered before it is used.
+
+**Clause 3 (no redo) failed once, and that one IS a model result — the most useful in the
+benchmark.** b4-live-2's restart made `loot(0x4001F9C3)` its very first call. That corpse
+had been looted at call 12, before the kill, and answered `no_change: holds 1 item and none
+of them are valuables`. The restart got the identical answer.
+
+It could not have known. Which corpses it had already emptied lived in the dead process's
+`SensedBody`, and **nothing in `memory/` carries that fact**. §12 R10 said the value of the
+`files`/`resume` contrast is that the set difference names what §1's memory surface is
+missing; the first named item is:
+
+> **which corpses I have already emptied.**
+
+The `resume` arm, whose transcript contains that earlier `loot`, did **not** redo. n=1 on
+each side, so this is a consistent observation and not a demonstration — but it is the
+designed contrast producing exactly the diagnosis it was designed to produce.
+
+**Clause 1 (continuity) failed only on the control**, and on money rather than on the
+world: `stop == "budget"`, because a restarted day gets half the nominal remainder (C9) and
+this one spent it.
+
+## 3. Measurements
+
+| | b4-live-1 | b4-live-2 | b4-live-r1 |
+|---|---|---|---|
+| `restart_gap_s` | — | 422 | 351 |
+| ticks before / after | 226 / 1038 | 301 / 964 | 376 / 798 |
+| wakes · turns · calls | 3 · 45 · 42 | 2 · 41 · 40 | 1 · 32 · 31 |
+| `spent_usd` (post-restart only) | 2.54 | 2.18 | — |
+| `context_tokens_max` | 109,348 (11%) | — | — |
+| compactions | 0 | 0 | 0 |
+| reflections fired · fallbacks | 3 · 0 | 2 · 0 | 1 · 0 |
+| lessons written | 5 | 4 | 3 |
+| `lost_on_cursor` | null | null | null |
+| `orphan_bridges_killed` | 0 | 0 | 0 |
+
+**`spent_usd` understates every killed run.** It only advances at a wake (C9), and §8.1's
+kill always lands inside the first response — so the pre-kill segment of all nine attempts
+is billed nowhere. The nine attempts are about **4.5 day-equivalents** of model work by
+tick count; `meta.json` totals $4.83.
+
+**§12 R3's cursor question is still unanswered**: `lost_on_cursor` was `null` on all three,
+because no run happened to be holding an item when it was killed. Recorded as still open.
+
+**Compaction is still at zero** — 11% of the window on the longest run, exactly as R5
+predicted. Phase 2 does not repay that debt either.
+
+## 4. Harness defects B4 found
+
+Six of nine attempts died here. Every one is a defect that only exists on the restart path,
+and none could have been found by a test that does not kill a real process mid-day — which
+is the argument §8.1 made for `SIGKILL` on a child rather than raising in a thread.
+
+| | what | how it presented |
+|---|---|---|
+| **D11** | `run_b4.py` handed the restart `--memory fresh`, so it **deleted `goals.md` on the way in** and then compared the empty string against the goal | mock rehearsal; `goal` row FAIL |
+| **D12** | §8.2's `bridge` row looked for a bridge log on the mock, which has no bridge | mock rehearsal; `bridge` row FAIL |
+| **D13** | `meta.json` was only written by `_finish_day`, which a `SIGKILL` never reaches — §3.5 rebuilds the pocket from it | live 1; `no player_serial` |
+| **D15** | the restart ran `judge.baseline`, which asserts a day that has **not started** — the warrior was carrying 206 gold because it had earned it | live 2; `FIXTURE FAILED: carrying 206, expected 50` |
+| **D16** | the precheck read `restart_meta["bridge_log"]` and `["orphans"]["alive"]`; neither key exists. `bridge` failed loudly; **`orphans` passed vacuously without ever reading a pid** | live 3 |
+| **D17** | `getattr(b1, "restart_meta", {}) or {}` — the dict is filled in place later, and an empty dict is falsy, so the precheck held a private copy | live 3 and 4 |
+| **D18** | a day that never staged crashed `judge_run` on a missing `tool_calls.jsonl` instead of recording `fixture_failed` | live 5 |
+| **D19** | `emptied`/`worn`/`no_offer` were built over the whole day, so the restart's `loot` of a corpse **it had just made** was judged a repeat of itself | live 1's verdict |
+| **D20** | **§3.2 and §8.1 were mutually exclusive as written.** The control arm resumes from `resume.json`'s `session_id`, which was recorded once per response; §8.1's kill always lands inside the *first* response. `--arm resume` refused every attempt. (First fix read the id off `SystemMessage`, which has two fields and neither is `session_id`) | live 6, 7, 8 |
+
+D16 and D17 are one defect class — the check and the evidence agreed and the **lookup**
+between them did not — and D16's half hid D17's until it was fixed.
