@@ -24,6 +24,16 @@
     "__init__.py",
     "pages/ (scripts/extract_world_kb.py)"
   ],
+  "foundry_source": "anima_agent/foundry",
+  "foundry_files": [
+    "eval.py",
+    "fitness.py",
+    "trajectory.py",
+    "uoconst.py"
+  ],
+  "foundry_hand_written": [
+    "__init__.py"
+  ],
   "test_files": [
     "fake_agent.py",
     "test_contract.py",
@@ -121,6 +131,16 @@
         "kb/wiki.py",
         "kb/_textindex.py",
         "kb/circuit_breaker.py"
+      ]
+    },
+    {
+      "id": 13,
+      "summary": "foundry/{uoconst,fitness}.py vendored verbatim to anima_agent/foundry/; trajectory.py's signal source swapped to our SensedSnapshot/SensedBody (TappedSensed, tap_snapshot) with the delta rules untouched and channel (a)'s gold read as pack + BankBox (§8.4); eval.py reduced to KernelTamperedError + assert_kernel_clean(kernel_path=anima_agent/foundry)",
+      "files": [
+        "foundry/uoconst.py",
+        "foundry/trajectory.py",
+        "foundry/fitness.py",
+        "foundry/eval.py"
       ]
     }
   ]

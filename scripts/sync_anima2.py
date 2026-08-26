@@ -52,6 +52,11 @@ DEST_PKG = REPO_ROOT / "anima_agent" / "anima2"
 #: which `scripts/extract_world_kb.py` writes and this script never touches — sits
 #: next to it.
 DEST_KB = REPO_ROOT / "anima_agent" / "kb"
+#: Patch 13's destination (PHASE3-IMPL §4.3). A THIRD package, and the only one nothing
+#: in `anima_agent/` may import: it is the ruler, not the agent. `skills/`, `cognition/`
+#: and `memory/` are forbidden from reaching it by `tests/test_kernel_guard.py`, and the
+#: one module that does import it is `scripts/skill_gate.py`.
+DEST_FOUNDRY = REPO_ROOT / "anima_agent" / "foundry"
 DEST_TESTS = REPO_ROOT / "tests"
 VENDORED_JSON = DEST_PKG / "VENDORED.json"
 
@@ -84,6 +89,24 @@ KB_MODULES = [
     "wiki.py",
     "_textindex.py",
     "circuit_breaker.py",
+]
+
+#: PATCH 13 (PHASE3-IMPL §4.3). The fitness kernel — the third verification stage, and
+#: the one the agent may not touch. Four modules of anima2's own `foundry/`, and the
+#: list is as short as it is on purpose: §4.3 refuses `archive.py`/`evolve.py`/
+#: `descriptor.py`/`life_eval.py` because evolution is Phase 5 and vendoring code
+#: nothing calls would make `--check` guard it forever.
+#:
+#: `fitness.py` and `uoconst.py` come across VERBATIM — the locked weights are "facts
+#: of the ruler, not of the agent" (`fitness.py`'s own docstring) and re-deciding them
+#: here would be this repo's agent editing its own scorer at vendoring time.
+#: `trajectory.py` gets its signal source swapped (see `patch_foundry_trajectory`) and
+#: `eval.py` is reduced to its kernel-integrity half (see `patch_foundry_eval`).
+FOUNDRY_MODULES = [
+    "uoconst.py",
+    "trajectory.py",
+    "fitness.py",
+    "eval.py",
 ]
 
 #: anima2 tests that come along, because the schema-31 lock is these tests rather
@@ -154,6 +177,13 @@ PATCHES = [
               "wiki root is anima_agent/kb/pages (ANIMA_KB_ROOT), the git-writing "
               "file_report half is removed, _EXCLUDED_TOP_DIRS kept",
           ["kb/wiki.py", "kb/_textindex.py", "kb/circuit_breaker.py"]),
+    Patch(13, "foundry/{uoconst,fitness}.py vendored verbatim to anima_agent/foundry/; "
+              "trajectory.py's signal source swapped to our SensedSnapshot/SensedBody "
+              "(TappedSensed, tap_snapshot) with the delta rules untouched and channel "
+              "(a)'s gold read as pack + BankBox (§8.4); eval.py reduced to "
+              "KernelTamperedError + assert_kernel_clean(kernel_path=anima_agent/foundry)",
+          ["foundry/uoconst.py", "foundry/trajectory.py", "foundry/fitness.py",
+           "foundry/eval.py"]),
 ]
 
 
@@ -1053,6 +1083,273 @@ _REPORT_COOLDOWN_S = 86400.0
     return text
 
 
+# --- patch 13: the fitness kernel ------------------------------------------------
+
+
+def extract_node(text: str, name: str, *, where: str, patch: int) -> str:
+    """The exact source lines of a top-level `def`/`class` named `name`.
+
+    `extract_function`'s sibling, and it exists for the same reason patch 10 needed
+    that one: patch 13 claims two of `eval.py`'s definitions come across VERBATIM, and
+    a hand-copied `assert_kernel_clean` would drift from anima2 silently while
+    `--check` kept calling the tree clean.
+    """
+    tree = ast.parse(text)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == name:
+            lines = text.splitlines()
+            return "\n".join(lines[node.lineno - 1:node.end_lineno])
+    raise PatchError(f"patch {patch}: {where} has no top-level `{name}`")
+
+
+#: What §4.3 keeps of anima2's `eval.py`. NOT `run_eval`/`EvalConfig`/`Scenario`: those
+#: drive anima2's own `Agent`/`Planner`/`Skill` — the rule engine this project exists
+#: to replace — and the eval harness we need is `scripts/skill_gate.py`, which is ours.
+#: What we do need is the half v1 called kernel integrity: refuse to score if the ruler
+#: has uncommitted changes.
+FOUNDRY_EVAL_KEEP = ("KernelTamperedError", "assert_kernel_clean")
+
+FOUNDRY_EVAL_HEADER = '''"""Kernel integrity — the half of anima2 `foundry/eval.py` this repo keeps.
+
+**VENDORED PATCH 13 (PHASE3-IMPL §4.3).** anima2's `eval.py` is an eval *harness*: it
+builds an `Agent` with a `Planner` and anima2 `Skill`s, ticks a fixed window and scores
+it. That harness is the rule engine this project replaces, and our equivalent is
+`scripts/skill_gate.py`. So what comes across is the two definitions the gate needs
+from it and nothing else — `KernelTamperedError` and `assert_kernel_clean`, both read
+out of the source by `scripts/sync_anima2.py::extract_node` rather than retyped.
+
+`assert_kernel_clean` is the SECOND of §4.3's two layers of inviolability. The first is
+static: `tests/test_kernel_guard.py` proves by AST that no module under
+`anima_agent/skills/`, `anima_agent/cognition/` or `anima_agent/memory/` imports
+`anima_agent.foundry` at all. This one is dynamic and runs immediately before a
+promotion is scored — if the kernel tree has so much as one uncommitted line the
+harness **refuses to score**, rather than trusting a ruler that may have been edited
+mid-run. anima2's own docstring calls that "defense-in-depth, not load-bearing this
+phase"; for us it is load-bearing from the start, and for exactly the reason anima2
+wrote down next to it: "it becomes load-bearing the moment a future skill-DSL (Phase 6)
+makes mutations touch code." That phase is this one.
+
+The default `kernel_path` is `anima_agent/foundry`, and it is the only line of the two
+definitions this repo chose (anima2's own default is `anima2/foundry`).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+__all__ = ["KERNEL_PATH", "KernelTamperedError", "assert_kernel_clean"]
+
+#: PHASE3-IMPL §4.3. Where the ruler lives in THIS repo.
+KERNEL_PATH = "anima_agent/foundry"
+
+
+'''
+
+
+def patch_foundry_eval(source_root: Path) -> str:
+    """`eval.py` reduced to its kernel-integrity half, with our own path as the default."""
+    where = "foundry/eval.py"
+    text = (source_root / "anima2" / "foundry" / "eval.py").read_text(encoding="utf-8")
+    parts = [extract_node(text, name, where=where, patch=13) for name in FOUNDRY_EVAL_KEEP]
+    body = "\n\n\n".join(parts)
+    body = sub(
+        body,
+        'def assert_kernel_clean(repo_root: str | Path = ".", '
+        'kernel_path: str = "anima2/foundry") -> None:',
+        'def assert_kernel_clean(repo_root: str | Path = ".",\n'
+        '                        kernel_path: str = KERNEL_PATH) -> None:',
+        where=where, patch=13)
+    return FOUNDRY_EVAL_HEADER + body + "\n"
+
+
+#: The class anima2's `trajectory.py` ends with, which patch 13 replaces wholesale.
+#: Matched on its opening two lines so the cut is anchored rather than positional.
+FOUNDRY_TAPPED_HEAD = (
+    'class TappedBody:\n'
+    '    """Kernel-owned `Body` wrapper — the mechanism channel (b) taps through.'
+)
+
+FOUNDRY_TAP = '''class TappedSensed:
+    """Kernel-owned `SensedBody` wrapper — the mechanism channel (b) taps through.
+
+    **VENDORED PATCH 13 (PHASE3-IMPL §4.3).** anima2's `TappedBody` wraps a raw `Body`
+    and taps the `Observation`/`Action` pair flowing through it. This wraps the
+    `SensedBody` that `BodyLoop` drives, which is the same seam one layer up: still
+    `observe()` in and `act()` out, so both tap points are the ones upstream documents,
+    but what flows through them is the observation stream our senses are built on —
+    what §4.3 means by "신호원을 우리 `SensedSnapshot` 으로". A caller that already
+    holds a snapshot rather than a body uses `TrajectoryRecorder.tap_snapshot` instead,
+    and that is the entry point `scripts/skill_gate.py` uses: our gate drives the skill
+    itself rather than ticking an `Agent`, so it samples one snapshot a tick.
+
+    **None of that touches the delta rules** (§12 R2). `tap_observation` and
+    `tap_action` above are byte-identical to anima2's, `items_into_pack`'s baseline fix
+    included — that comment is this risk's documentation and re-deriving it here would
+    be repeating the mistake it records.
+
+    Everything else forwards to `inner`, reads AND writes: `BodyLoop` sets
+    `sensed.tick_s` and `sensed.actor` through this object, and a wrapper that swallowed
+    one of those writes would change the behavior of the agent it claims to observe
+    passively. Upstream's contract — "byte-for-byte identical to running undecorated" —
+    is the whole point of the class, and forwarding `__setattr__` is what it costs here.
+    """
+
+    #: The three names that belong to the wrapper rather than to the body it wraps.
+    _OWN = ("_inner", "_recorder", "_last_obs")
+
+    def __init__(self, inner: Any, recorder: "TrajectoryRecorder") -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_recorder", recorder)
+        object.__setattr__(self, "_last_obs", None)
+
+    def observe(self) -> Observation:
+        obs = self._inner.observe()
+        self._recorder.tap_observation(obs)
+        object.__setattr__(self, "_last_obs", obs)
+        return obs
+
+    def act(self, action: Action, **kwargs: Any) -> None:
+        # `SensedBody.act` takes a `by=` keyword our activities pass and anima2's
+        # `Body.act` does not have. Forwarded, not dropped.
+        if self._last_obs is not None:
+            self._recorder.tap_action(action, self._last_obs)
+        self._inner.act(action, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in TappedSensed._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_inner"), name, value)
+'''
+
+FOUNDRY_TAP_SNAPSHOT = '''    def tap_snapshot(self, snap: Any, ts: float | None = None) -> None:
+        """**VENDORED PATCH 13.** One `SensedSnapshot`, folded through `tap_observation`.
+
+        The signal-source swap §4.3 asks for, and one line on purpose: a second
+        implementation of the fold would be a second place the delta rules live, which
+        is precisely what §12 R2 forbids. A snapshot taken before the body has observed
+        anything carries no observation and is skipped rather than folded as an empty
+        world — an empty world would mint a `positions` entry at (0, 0) and a dead
+        `hp_samples` reading, and `alive_fraction` would then report a death that never
+        happened.
+        """
+        obs = getattr(snap, "obs", None)
+        if obs is None:
+            return
+        self.tap_observation(obs, ts)
+
+'''
+
+
+def patch_foundry_trajectory(text: str) -> str:
+    """Four changes, one cause: the signal source is ours, the delta rules are theirs.
+
+    PHASE3-IMPL §4.3's table says of `trajectory.py`: "신호원을 우리 `SensedSnapshot`
+    으로. **델타 규칙은 한 글자도 안 바꾼다**". Every substitution below is about where
+    a number COMES FROM, and none is about what happens to it once it has arrived.
+    """
+    where = "foundry/trajectory.py"
+
+    # 1. The contract and the GM live in the vendored package here, not beside us.
+    text = sub(text,
+               "from ..contract import Action, Observation, Walk\nfrom . import uoconst",
+               "from ..anima2.contract import Action, Observation, Walk\n"
+               "from . import uoconst",
+               where=where, patch=13)
+    text = sub(text, "    from ..control import GmControl",
+               "    from ..anima2.control import GmControl", where=where, patch=13)
+    text = sub(text, "from typing import TYPE_CHECKING",
+               "from typing import TYPE_CHECKING, Any", where=where, patch=13)
+
+    # 2. Channel (a) may be absent. anima2's recorder always had a GM; stage 1 of our
+    #    ladder (§4.1) and every offline test of stage 3 have none, and a kernel that
+    #    could only exist beside a live shard would be a kernel nothing can check.
+    text = sub(
+        text,
+        '        self, gm: "GmControl", subject_serial: int, *, '
+        'skill_names: Sequence[str] = ("Mining",),',
+        '        self, gm: "GmControl | None", subject_serial: int, *,\n'
+        '        skill_names: Sequence[str] = (),',
+        where=where, patch=13)
+
+    text = sub(
+        text,
+        '''    def _read_skill_base(self, name: str) -> float:
+        val = self.gm.get_property_value(f"Skills.{name}.Base", self.subject_serial)''',
+        '''    def _read_skill_base(self, name: str) -> float:
+        val = self._get(f"Skills.{name}.Base")''',
+        where=where, patch=13)
+
+    # 3. The gold read. `Mobile.TotalGold` is the PACK, not pack + bank.
+    text = sub(
+        text,
+        '''    def _read_gold(self) -> int:
+        val = self.gm.get_property_value("TotalGold", self.subject_serial)
+        return int(val) if isinstance(val, float) else 0
+
+    def _read_alive(self) -> bool:
+        # `None` (no reply / inaccessible property) defaults to alive,
+        # matching v1's own "no evidence of death -> assume alive".
+        val = self.gm.get_property_value("Hits", self.subject_serial)
+        return not (isinstance(val, float) and val <= 0)''',
+        '''    def _read_gold(self) -> int:
+        """VENDORED PATCH 13: the pack AND the box, because here they are two reads.
+
+        `Mobile.TotalGold` sums the pack only — `BankBox.IsVirtualItem` is true
+        (`Server/Items/Containers.cs:22`) and `Mobile.UpdateTotals` skips virtual items
+        (`Server/Mobile.cs:6754-6758`). This repo measured that on B1 day 1 and wrote it
+        down as `staging/warrior.py::BANK_GOLD_PROPERTY`. anima2 mines and never banks,
+        so one read is right for anima2; a warrior who banks would read as a NEGATIVE
+        `gold_delta` on exactly the window where the work happened, and §4.3's
+        comparison against a do-nothing control would rank the control higher. Two
+        `[Get`s, summed. The delta rule that consumes the number is unchanged.
+        """
+        total = 0
+        for prop in ("TotalGold", "BankBox.TotalGold"):
+            val = self._get(prop)
+            if isinstance(val, (int, float)):
+                total += int(val)
+        return total
+
+    def _read_alive(self) -> bool:
+        # `None` (no reply / inaccessible property) defaults to alive,
+        # matching v1's own "no evidence of death -> assume alive".
+        val = self._get("Hits")
+        return not (isinstance(val, float) and val <= 0)
+
+    def _get(self, prop: str) -> Any:
+        """VENDORED PATCH 13: one `[Get`, or `None` when there is no GM to ask.
+
+        A recorder with `gm=None` has no channel (a) at all, and every reading then
+        defaults the way an unanswered `[Get` already did upstream — `0.0` of a skill,
+        `0` gold, alive. `compute_fitness` still runs and reports the channel (b) terms,
+        which is what makes stage 3 computable offline and therefore testable.
+        """
+        if self.gm is None:
+            return None
+        return self.gm.get_property_value(prop, self.subject_serial)''',
+        where=where, patch=13)
+
+    # 4. The tap itself: a snapshot entry point, and a `SensedBody` wrapper.
+    text = sub(
+        text,
+        "    def tap_action(self, action: Action, pre_obs: Observation) -> None:",
+        FOUNDRY_TAP_SNAPSHOT
+        + "    def tap_action(self, action: Action, pre_obs: Observation) -> None:",
+        where=where, patch=13)
+
+    head = text.find(FOUNDRY_TAPPED_HEAD)
+    if head < 0:
+        raise PatchError(
+            f"patch 13 on {where}: no `TappedBody` class to replace — upstream moved")
+    return text[:head] + FOUNDRY_TAP
+
+
+
 # --- patch 7 + the AST filter --------------------------------------------------
 
 _ABS_IMPORT = re.compile(r"^(\s*)(from|import) anima2(\.|\b)", re.MULTILINE)
@@ -1221,6 +1518,21 @@ def build(source_root: Path) -> dict[Path, str]:
             text = patch_kb_wiki(text)
         out[DEST_KB / name] = BANNER.format(name=name, patches="12") + text
 
+    # PATCH 13 (PHASE3-IMPL §4.3). The third destination, and the one with a rule of its
+    # own: nothing under `anima_agent/` may import it. `eval.py` is not copied but
+    # EXTRACTED — two definitions out of a 656-line harness — so it is built from the
+    # source path rather than from `text`.
+    foundry_src = pkg_src / "foundry"
+    for name in FOUNDRY_MODULES:
+        if name == "eval.py":
+            text = patch_foundry_eval(source_root)
+        else:
+            text = (foundry_src / name).read_text(encoding="utf-8")
+            if name == "trajectory.py":
+                text = patch_foundry_trajectory(text)
+        out[DEST_FOUNDRY / name] = (
+            BANNER.format(name=f"foundry/{name}", patches="13") + text)
+
     for rel, dest in TEST_FILES.items():
         text = patch_test_imports((source_root / rel).read_text(encoding="utf-8"))
         out[DEST_TESTS / dest] = BANNER.format(name=rel, patches="7") + text
@@ -1246,6 +1558,12 @@ def manifest(sha: str) -> str:
         "kb_source": "anima_agent/kb",
         "kb_files": sorted(KB_MODULES),
         "kb_hand_written": ["__init__.py", "pages/ (scripts/extract_world_kb.py)"],
+        # PATCH 13's third destination, and a third key for the same reason patch 12
+        # needed a second one: `files` means `anima_agent/anima2/` to every reader of
+        # this manifest (`tests/test_vendored_phase1.py` asserts its exact contents).
+        "foundry_source": "anima_agent/foundry",
+        "foundry_files": sorted(FOUNDRY_MODULES),
+        "foundry_hand_written": ["__init__.py"],
         "test_files": sorted([*TEST_FILES.values(), IPC_TEST_DEST]),
         "hand_written": ["__init__.py", "constants.py", "spots.py", "mock_ext.py"],
         "patches": [{"id": p.id, "summary": p.summary, "files": p.files} for p in PATCHES],
