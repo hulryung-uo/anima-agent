@@ -494,8 +494,18 @@ def test_the_worktree_is_created_and_removed_and_the_repo_is_untouched(tmp_path)
     assert not tree.changed(), "a fresh worktree at HEAD has no changes"
 
     (tree.path / generated_dir("smoke_probe")).mkdir(parents=True)
-    skill_path(tree.path, "smoke_probe").write_text(GEAR_UP)
-    assert any("smoke_probe" in c for c in tree.changed())
+    written = skill_path(tree.path, "smoke_probe")
+    written.write_text(GEAR_UP)
+
+    # The worktree is writable and separate — the file is on disk here and nowhere in
+    # the repo. It is deliberately NOT asserted through `tree.changed()`: P3-D's
+    # `anima_agent/skills/generated/.gitignore` ignores everything it governs so that a
+    # skill cannot reach the tree without a person running `skill_promote.py --promote`,
+    # and `changed()` reads `git status`, which honours that. The two intents collided
+    # here — writability proved through git, and invisibility to git as a safety
+    # property — and the safety property is the one that has to win.
+    assert written.read_text() == GEAR_UP
+    assert not (repo / generated_dir("smoke_probe")).exists()
 
     tree.remove()
     assert not tree.path.exists()
