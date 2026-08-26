@@ -31,6 +31,7 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 from .constants import (
     BACKPACK_LAYER,
@@ -81,6 +82,7 @@ from .contract import (
     SkillView,
     TargetCancel,
     TargetCursor,
+    TargetGround,
     TargetObject,
     Use,
     Walk,
@@ -692,6 +694,90 @@ RECENT_DAMAGE_CAP = 16
 #: is the only way to give that path offline coverage.
 VENDOR_WINDOW_SIZE = 15
 
+# --- mining, smelting and a craft gump (PHASE3-IMPL §0.3) -----------------------------
+#
+# PLAN §5 wrote off `MockBody` for "combat, targeting, craft gumps and death"; Phase 1
+# added the first, the third and the fourth (`CombatMockBody`), and what is left is the
+# chain B2-solo needs: dig ore out of the ground, smelt it into ingots at a forge, and
+# turn ingots into a dagger through a craft menu. §0.3 opened all three and found that
+# only ONE of them needed anything new on our tool surface — `gump_reply` — because
+# mining is `Use` + `TargetGround` and smelting is `Use` + `TargetObject`, and this repo
+# has had `use` and `target(x, y)` since the PoC.
+#
+# **Minimum, deliberately.** Not ServUO's harvest banks, not its ore-size table, not its
+# skill checks. Enough physics that the three exchanges have a right answer and a wrong
+# one, and no more, because a mock that models a rule the shard's numbers do not match
+# teaches a skill something it will unlearn live (§D7).
+#
+# Every field this adds to `CombatMockBody` defaults to empty, so all fifty-odd existing
+# fixtures build the world they built before, down to the RNG draw order.
+
+#: ServUO pickaxe/shovel arts (`../anima2/anima2/skills/harvest.py:38`).
+PICKAXE_GRAPHIC = 0x0E85
+#: Ore, the common pile (`../anima2/anima2/skills/smelt.py`'s `ORE_GRAPHICS`).
+ORE_GRAPHIC = 0x19B9
+#: An iron ingot stack (same module's `INGOT_GRAPHICS`).
+INGOT_GRAPHIC = 0x1BF2
+#: A forge item (`Ore.IsForge`/`CheckAnvilAndForge` accept this art).
+FORGE_GRAPHIC = 0x0FB1
+#: Smith's tongs — a craft tool that opens the blacksmith gump (`craft.py:31`).
+TONGS_GRAPHIC = 0x0FBB
+#: A dagger (`SBBlacksmith.cs`, via `craft.py:88`).
+DAGGER_GRAPHIC = 0x0F52
+
+#: How far a dig reaches (`harvest.py`'s `PROBE_OFFSETS` is a Chebyshev-2 ring).
+MINE_REACH = 2
+#: `Ore.cs`'s `InternalTarget(2, ...)` — how close the forge has to be to smelt.
+FORGE_REACH = 2
+#: What one dig yields, and how many ingots one pile smelts into. Flat numbers: the
+#: shard rolls a size and a skill check, and neither is a fact this world knows.
+ORE_PER_DIG = 2
+INGOTS_PER_ORE = 1
+#: `DefBlacksmithy.cs`: `AddCraft(typeof(Dagger), ..., typeof(IronIngot), ..., 3, ...)`.
+DAGGER_INGOT_COST = 3
+
+#: This world's craft-menu id. Like `RESURRECT_GUMP_ID` the NUMBER means nothing —
+#: ServUO assigns one per gump instance — and what matters is that the buttons are the
+#: ones anima2 measured live against this shard (`craft.py:80-84`).
+CRAFT_GUMP_ID = 0x0C24F7
+#: `CraftGump.GetButtonID` = `1 + type + index*7`. Bladed category, dagger, make-last.
+CRAFT_CATEGORY_BTN = 22
+CRAFT_DAGGER_BTN = 16
+CRAFT_MAKE_LAST_BTN = 21
+#: Button 0 is CLOSE on every ServUO gump. `MockBody.act` already models that for a
+#: gump nothing else claims; the craft menu is claimed by `_answer_craft`, so the
+#: number is named here rather than reached for out of the tool layer — a body must
+#: not depend on `tools/`, which is the direction this whole package points.
+CRAFT_CLOSE_BUTTON = 0
+
+#: Cliloc 1044037, "You do not have sufficient metal to make that." — the server's own
+#: word for a starved craft, and the reason a starved MAKE leaves the gump untouched:
+#: nothing about the window changed, so `gump_reply` answers `no_change` and the
+#: journal line is what says why (§2.2's table).
+NOT_ENOUGH_METAL_CLILOC = 1044037
+#: 503040, "There is no metal here to mine." — a dig at a tile with no ore.
+NO_METAL_HERE_CLILOC = 503040
+#: 501988, "You smelt the ore removing the impurities and put the metal in your pack."
+SMELTED_CLILOC = 501988
+#: 501986, "You have no ore to smelt" — sent when the pile is gone by the time the
+#: cursor is answered.
+NOTHING_TO_SMELT_CLILOC = 501986
+
+#: Every localized line this world can say, by id. `_say_cliloc` fills BOTH the
+#: cliloc and the words, because the reflexes match on the id and the report shows
+#: the words — a mock that filled only one would leave one of the two untested.
+CRAFT_LINES: dict[int, str] = {
+    NOT_ENOUGH_METAL_CLILOC: "You do not have sufficient metal to make that.",
+    NO_METAL_HERE_CLILOC: "There is no metal here to mine.",
+    SMELTED_CLILOC: ("You smelt the ore removing the impurities and put the metal "
+                     "in your pack."),
+    NOTHING_TO_SMELT_CLILOC: "You have no ore to smelt.",
+}
+
+#: One table for `_say_cliloc` to read. Two dictionaries and one lookup, so that adding
+#: a line is adding it next to the rule it belongs to and never to a third place.
+CLILOC_LINES: dict[int, str] = {**BANDAGE_LINES, **CRAFT_LINES}
+
 
 @dataclass
 class MockCreature:
@@ -813,6 +899,21 @@ class CombatMockBody(RoutedMockBody):
     _slips: int = 0
     #: The body worn before dying, restored on resurrection.
     _living_body: int = 0
+    #: Tiles a dig finds ore under (§0.3). Empty in every fixture that is not about
+    #: mining, which is all of them but one — an empty set is a world where every
+    #: `TargetGround` answered with a pickaxe says "there is no metal here to mine",
+    #: and that is what the ground of a warrior pocket actually is.
+    ore_tiles: set = field(default_factory=set)
+    #: The dig/smelt cursor in flight: which tool or pile opened it. `None` for the
+    #: bandage cursor, which is `_bandage_serial`'s.
+    _harvest_serial: int | None = None
+    _smelt_serial: int | None = None
+    #: How many items the craft gump has made. It rides in the gump's layout so that a
+    #: re-shown menu is OBSERVABLY a different window from the one that was answered —
+    #: `gump_reply` judges on the gump list and a craft that produced a dagger must not
+    #: read as a button that did nothing (§2.2).
+    _craft_made: int = 0
+
     #: While a target cursor is open, swallow every `Use` and `PopupRequest` (§7.3,
     #: B5-G). **Off by default, and the default is the honest one.**
     #:
@@ -935,9 +1036,13 @@ class CombatMockBody(RoutedMockBody):
             return self._use(action)
         if isinstance(action, TargetObject):
             return self._answer_cursor(action.serial)
+        if isinstance(action, TargetGround):
+            return self._answer_ground(action)
         if isinstance(action, TargetCancel):
             self.pending_target = None
             self._bandage_serial = None
+            self._harvest_serial = None
+            self._smelt_serial = None
             return True
         if isinstance(action, GumpResponse):
             return self._answer_gump(action)
@@ -1131,6 +1236,8 @@ class CombatMockBody(RoutedMockBody):
     def _answer_gump(self, action: GumpResponse) -> bool:
         gump = next((g for g in self.gumps
                      if getattr(g, "gump_id", None) == action.gump_id), None)
+        if gump is not None and gump.gump_id == CRAFT_GUMP_ID:
+            return self._answer_craft(gump, action)
         if gump is None or gump.gump_id != RESURRECT_GUMP_ID:
             return False   # somebody else's dialog: `MockBody.act` still closes it
         self.gumps.remove(gump)
@@ -1146,6 +1253,155 @@ class CombatMockBody(RoutedMockBody):
         self.war = False
         return True
 
+    # --- ore, ingots and a craft menu (§0.3) ------------------------------------
+
+    def _open_cursor(self, kind: str, item: ItemView) -> bool:
+        """A dig or a smelt opens a target cursor and waits, exactly as a bandage does.
+
+        `target_type` is 1 (ground) for a dig and 0 (object) for a smelt, because that
+        is what the two ServUO harvest/`Ore.OnDoubleClick` targets actually ask for and
+        `tools/v1.py::target` sends one or the other depending on which arguments it
+        was given. A second cursor while one is open is dropped: the server has one.
+        """
+        if self.player.dead or self.pending_target is not None:
+            return True
+        if kind == "harvest":
+            self._harvest_serial = item.serial
+        else:
+            self._smelt_serial = item.serial
+        self.pending_target = TargetCursor(
+            target_type=1 if kind == "harvest" else 0,
+            cursor_id=self.tick, cursor_flag=0)
+        return True
+
+    def _answer_ground(self, action: TargetGround) -> bool:
+        """A dig. Ore comes out of `ore_tiles` within `MINE_REACH`, or a cliloc says no."""
+        if self.pending_target is None:
+            return True
+        self.pending_target = None
+        tool, self._harvest_serial = self._harvest_serial, None
+        if tool is None or tool not in self.items:
+            return True
+        tile = (action.x, action.y)
+        reachable = chebyshev(self.player.pos, Position(action.x, action.y, 0)) <= MINE_REACH
+        if tile not in self.ore_tiles or not reachable:
+            # No `HarvestBank`, no respawn timer, no skill roll — §0.3's "minimum".
+            # What IS modelled is the one distinction a skill has to act on: the tile
+            # answered and gave nothing, and it said so.
+            self._say_cliloc(NO_METAL_HERE_CLILOC)
+            return True
+        self._add_to_pack(ORE_GRAPHIC, ORE_PER_DIG)
+        return True
+
+    def _smelt(self, forge_serial: int) -> bool:
+        """A smelt. The whole targeted pile becomes ingots, or a cliloc says why not."""
+        pile_serial, self._smelt_serial = self._smelt_serial, None
+        pile = self.items.get(pile_serial) if pile_serial else None
+        forge = self.items.get(forge_serial)
+        if pile is None or pile.graphic != ORE_GRAPHIC:
+            self._say_cliloc(NOTHING_TO_SMELT_CLILOC)
+            return True
+        if forge is None or forge.graphic != FORGE_GRAPHIC \
+                or chebyshev(self.player.pos, forge.pos) > FORGE_REACH:
+            # Answering the cursor with something that is not a forge in range is a
+            # silent nothing live: the pile stays, and so does the ore.
+            return True
+        amount = pile.amount
+        self.items.pop(pile.serial, None)
+        self._add_to_pack(INGOT_GRAPHIC, amount * INGOTS_PER_ORE)
+        self._say_cliloc(SMELTED_CLILOC)
+        return True
+
+    def _open_craft_gump(self) -> bool:
+        """Double-clicking a smith's tool shows the craft menu, or re-shows it."""
+        if self.player.dead:
+            return True
+        if any(getattr(g, "gump_id", None) == CRAFT_GUMP_ID for g in self.gumps):
+            return True
+        self.gumps.append(self._craft_gump())
+        return True
+
+    def _craft_gump(self) -> GumpView:
+        """The menu, with `_craft_made` in the layout so a re-show is observable."""
+        return GumpView(
+            serial=self.player.serial, gump_id=CRAFT_GUMP_ID,
+            layout=f"craftgump made={self._craft_made}",
+            elements=[
+                {"type": "button", "reply_id": CRAFT_CATEGORY_BTN},
+                {"type": "button", "reply_id": CRAFT_DAGGER_BTN},
+                {"type": "button", "reply_id": CRAFT_MAKE_LAST_BTN},
+            ])
+
+    def _answer_craft(self, gump: GumpView, action: GumpResponse) -> bool:
+        """Three buttons and a starved case, and the starved case changes NOTHING.
+
+        That is the point of it. `gump_reply` reads the gump list to decide what a
+        button did (§2.2), so a craft that could not run has to leave the window
+        exactly as it was — the journal line is what carries the reason, the same way
+        every silent ServUO refusal in this world does.
+        """
+        if action.button == CRAFT_CLOSE_BUTTON:
+            self.gumps.remove(gump)
+            return True
+        if action.button == CRAFT_CATEGORY_BTN:
+            # A page change. Same window, different contents: `elements` grows by one.
+            gump.layout = f"{gump.layout} page=bladed"
+            gump.elements = list(gump.elements) + [{"type": "text", "text": "bladed"}]
+            return True
+        if action.button not in (CRAFT_DAGGER_BTN, CRAFT_MAKE_LAST_BTN):
+            return True     # an id this menu does not have: swallowed, nothing changes
+        ingots = self._pack_amount(INGOT_GRAPHIC)
+        if ingots < DAGGER_INGOT_COST:
+            self._say_cliloc(NOT_ENOUGH_METAL_CLILOC)
+            return True
+        self._take_from_pack(INGOT_GRAPHIC, DAGGER_INGOT_COST)
+        self._add_to_pack(DAGGER_GRAPHIC, 1, stacking=False)
+        self._craft_made += 1
+        self.gumps.remove(gump)
+        self.gumps.append(self._craft_gump())
+        return True
+
+    # --- pack arithmetic the three of them share -------------------------------
+
+    def _pack_amount(self, graphic: int) -> int:
+        pack = self._pack_serial()
+        return sum(i.amount for i in self.items.values()
+                   if i.graphic == graphic and i.container == pack)
+
+    def _add_to_pack(self, graphic: int, amount: int, *, stacking: bool = True) -> ItemView:
+        """Merge into an existing stack of the same art, or make a new item.
+
+        `Item.WillStack` wants an exact `ItemID` match, which is why ore that rolled a
+        different pile art does not merge live; this world rolls one art, so the rule
+        it models is the merge and not the roll (§0.3's "minimum").
+        """
+        pack = self._pack_serial()
+        if stacking:
+            for item in self.items.values():
+                if item.graphic == graphic and item.container == pack:
+                    item.amount += amount
+                    return item
+        serial = self._next_serial()
+        item = ItemView(serial=serial, graphic=graphic, amount=amount,
+                        pos=Position(), container=pack, layer=0, distance=0)
+        self.items[serial] = item
+        return item
+
+    def _take_from_pack(self, graphic: int, amount: int) -> int:
+        pack = self._pack_serial()
+        left = amount
+        for item in list(self.items.values()):
+            if left <= 0:
+                break
+            if item.graphic != graphic or item.container != pack:
+                continue
+            taken = min(left, item.amount)
+            item.amount -= taken
+            left -= taken
+            if item.amount <= 0:
+                self.items.pop(item.serial, None)
+        return amount - left
+
     # --- bandages --------------------------------------------------------------
 
     def _use(self, action: Use) -> bool:
@@ -1157,6 +1413,12 @@ class CombatMockBody(RoutedMockBody):
             if chebyshev(self.player.pos, item.pos) <= CORPSE_REACH:
                 self._opened.add(item.serial)
             return True
+        if item.graphic == PICKAXE_GRAPHIC:
+            return self._open_cursor("harvest", item)
+        if item.graphic == ORE_GRAPHIC:
+            return self._open_cursor("smelt", item)
+        if item.graphic == TONGS_GRAPHIC:
+            return self._open_craft_gump()
         if item.graphic != BANDAGE_GRAPHIC:
             return False
         if self.player.dead or self.pending_target is not None:
@@ -1171,6 +1433,16 @@ class CombatMockBody(RoutedMockBody):
 
     def _answer_cursor(self, serial: int) -> bool:
         if self.pending_target is None:
+            return True
+        if self._smelt_serial is not None:
+            self.pending_target = None
+            return self._smelt(serial)
+        if self._harvest_serial is not None:
+            # A dig cursor answered with an OBJECT. ServUO's harvest target takes a
+            # tile; pointing it at a person consumes the cursor and says nothing,
+            # which is the same silence an unhandled target has live.
+            self.pending_target = None
+            self._harvest_serial = None
             return True
         self.pending_target = None
         bandage_serial, self._bandage_serial = self._bandage_serial, None
@@ -1235,7 +1507,7 @@ class CombatMockBody(RoutedMockBody):
         """
         self._journal.append(JournalEntry(
             serial=self.player.serial, name=self.player.name, text="", msg_type=0,
-            hue=0, cliloc=cliloc, display=BANDAGE_LINES.get(cliloc, "")))
+            hue=0, cliloc=cliloc, display=CLILOC_LINES.get(cliloc, "")))
 
     # --- what an observation shows ---------------------------------------------
 
@@ -1371,6 +1643,12 @@ WARRIOR_BANKER_SERIAL = 0x2001
 WARRIOR_HEALER_SERIAL = 0x2002
 WARRIOR_VENDOR_SERIAL = 0x2003
 WARRIOR_BANK_BOX_SERIAL = 0x0A01
+#: The three §0.3 adds: a pickaxe and a smith's tongs in the pack, and a forge on the
+#: ground. Allocated clear of the gear range so a fixture that stages all of them
+#: still reads as one list of numbers.
+WARRIOR_PICKAXE_SERIAL = 0x0820
+WARRIOR_TONGS_SERIAL = 0x0821
+WARRIOR_FORGE_SERIAL = 0x0822
 #: Prey serials, in the order `make_combat_world(ettins=n)` places them.
 ETTIN_SERIALS = (0x3001, 0x3002, 0x3003, 0x3004)
 #: Stock serials for the vendor's shelves.
@@ -1465,6 +1743,16 @@ def make_combat_world(
     prey_at: tuple[tuple[int, int], ...] | None = None,
     #: `MockCreature.creep_every` for every creature staged here (§7.3, B5-L).
     creep_every: int | None = None,
+    # --- what B2-solo's chain needs (PHASE3-IMPL §0.3) ---------------------------
+    #: A pickaxe and a smith's tongs in the pack, and a forge on the ground at
+    #: `forge_at`. All three default off, so every fixture that came before this
+    #: paragraph builds exactly the world it built.
+    pickaxe: bool = False,
+    tongs: bool = False,
+    forge_at: tuple[int, int] | None = None,
+    #: Tiles a dig finds ore under. `None` means none, which is what the ground of a
+    #: warrior pocket is; `"around"` is the eight neighbours of the stand.
+    ore_tiles: Any = None,
 ) -> CombatMockBody:
     """The staged warrior pocket, offline: a fighter, its prey, and the four shops.
 
@@ -1496,6 +1784,11 @@ def make_combat_world(
         cursor_blocks_actions=cursor_blocks_actions,
     )
     body.player.pos = Position(sx, sy, body.z_at((sx, sy)))
+    if ore_tiles == "around":
+        body.ore_tiles = {(sx + dx, sy + dy)
+                          for dx in (-1, 0, 1) for dy in (-1, 0, 1) if (dx, dy) != (0, 0)}
+    elif ore_tiles:
+        body.ore_tiles = {(int(x), int(y)) for x, y in ore_tiles}
     body.items[WARRIOR_PACK_SERIAL] = ItemView(
         serial=WARRIOR_PACK_SERIAL, graphic=BACKPACK_GRAPHIC, amount=1, pos=Position(),
         container=WARRIOR_SERIAL, layer=BACKPACK_LAYER, distance=0)
@@ -1522,6 +1815,20 @@ def make_combat_world(
             body.items[serial] = ItemView(
                 serial=serial, graphic=graphic, amount=1, pos=Position(),
                 container=worn, layer=0 if stow_gear else layer, distance=0)
+    if pickaxe:
+        body.items[WARRIOR_PICKAXE_SERIAL] = ItemView(
+            serial=WARRIOR_PICKAXE_SERIAL, graphic=PICKAXE_GRAPHIC, amount=1,
+            pos=Position(), container=WARRIOR_PACK_SERIAL, layer=0, distance=0)
+    if tongs:
+        body.items[WARRIOR_TONGS_SERIAL] = ItemView(
+            serial=WARRIOR_TONGS_SERIAL, graphic=TONGS_GRAPHIC, amount=1,
+            pos=Position(), container=WARRIOR_PACK_SERIAL, layer=0, distance=0)
+    if forge_at is not None:
+        fx, fy = forge_at
+        body.items[WARRIOR_FORGE_SERIAL] = ItemView(
+            serial=WARRIOR_FORGE_SERIAL, graphic=FORGE_GRAPHIC, amount=1,
+            pos=Position(fx, fy, body.z_at((fx, fy))), container=None, layer=0,
+            distance=0)
     if banker:
         bx, by = banker_at or (sx, sy + VENDOR_GAP)
         body.bankers[WARRIOR_BANKER_SERIAL] = MockBanker(
