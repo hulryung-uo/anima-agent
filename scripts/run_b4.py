@@ -233,15 +233,21 @@ def _items(row: dict) -> dict[int, dict]:
     return {int(i["serial"]): i for i in (obs.get("items") or []) if "serial" in i}
 
 
-def build_scene(rows: list[dict], meta: dict) -> b4_mod.B4Scene:
+def build_scene(rows: list[dict], meta: dict, before_idx: int | None = None
+                ) -> b4_mod.B4Scene:
     """§8.3's `B4Scene`, read off the rows the restarted process wrote.
 
     Four of the six sets come from what an observation says a thing IS — the staged
-    shops by serial, hostiles by notoriety, corpses by graphic — and two come from what
-    the day already DID (`worn`, `emptied`, `no_offer`), which is why they are computed
-    over the whole day's rows and not just the judged ones: a `loot` that emptied a
-    corpse at tick 300 makes a `loot` of the same corpse at tick 900 a redo, and the
-    kill in between does not change that.
+    shops by serial, hostiles by notoriety, corpses by graphic — and three come from what
+    the day already DID (`worn`, `emptied`, `no_offer`).
+
+    **D19: those three are built from rows BEFORE the kill only**, which is what §8.3
+    says in as many words ("a (vendor, graphic) pair that had ALREADY received
+    `no_offer` before the kill"). Built over the whole day instead, the first live run
+    marked its own `loot` a redo: the restart killed an ettin, looted the corpse it had
+    just made for 191 gold, and that very row put the corpse into `emptied` — so the row
+    was judged a repeat of itself. A redo is a repeat of something the day did BEFORE it
+    was interrupted; there is nothing else it could mean.
 
     `toward`/`closer` are the one piece of arithmetic: for each `walk_to`, which labelled
     thing it named, and whether the NEXT row saw it nearer than this one did. §8.3 says
@@ -263,6 +269,10 @@ def build_scene(rows: list[dict], meta: dict) -> b4_mod.B4Scene:
     closer: set[int] = set()
 
     for pos, row in enumerate(rows):
+        idx_now = row.get("tool_call_idx")
+        # D19. Everything the day did before the seam, and nothing after it.
+        pre_kill = before_idx is None or (isinstance(idx_now, int)
+                                          and idx_now < before_idx)
         for serial, mob in _mobiles(row).items():
             if int(mob.get("notoriety") or 0) in HOSTILE_NOTORIETY:
                 hostile.add(serial)
@@ -274,7 +284,7 @@ def build_scene(rows: list[dict], meta: dict) -> b4_mod.B4Scene:
         args = row.get("tool_input") or {}
         kind = row.get("outcome_kind")
         text = (row.get("result_text") or "")
-        if name == "equip" and kind in ("done", "no_change"):
+        if name == "equip" and kind in ("done", "no_change") and pre_kill:
             serial = b4_mod._serial(args)  # noqa: SLF001 - its own parser
             if serial is not None:
                 worn.add(serial)
@@ -282,9 +292,9 @@ def build_scene(rows: list[dict], meta: dict) -> b4_mod.B4Scene:
             serial = b4_mod._serial(args, "corpse") or b4_mod._serial(args)
             if serial is not None:
                 corpse.add(serial)
-                if kind in ("no_change", "done"):
+                if kind in ("no_change", "done") and pre_kill:
                     emptied.add(serial)
-        if name == "vendor_buy" and kind == "no_offer":
+        if name == "vendor_buy" and kind == "no_offer" and pre_kill:
             pair = (b4_mod._serial(args, "vendor"),  # noqa: SLF001
                     b4_mod._serial(args, "graphic"))  # noqa: SLF001
             if pair[0] is not None and pair[1] is not None:
@@ -391,7 +401,7 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         boundary = int(segments[0].get("tool_calls", 0)) if segments else 0
     after = [r for r in rows if int(r.get("tool_call_idx", -1)) >= boundary]
 
-    scene = build_scene(rows, meta)
+    scene = build_scene(rows, meta, before_idx=boundary)
     turn_of = turn_index(run_dir)
     verdict = meta.get("verdict") or {}
     judge2 = meta.get("judge2") or {}
@@ -449,6 +459,24 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
     # proposal rather than as a Phase 2 pass.
     mind = frozenset({"recall", "set_goal", "goal_done", "remember",
                       "wiki_search", "wiki_read"})
+    # --- and a second thing the registered predicate cannot see -----------------------
+    #
+    # §8.3's `intent_kind` table is FIRST MATCH WINS over the goal text, and `bank` is
+    # the first row. The first live run set the goal "Gear up (plate + katana), then hunt
+    # nearby creatures for loot and bank the gold" — three intentions in one sentence —
+    # and was classified `bank`. It came back from the kill and resumed HUNTING, which is
+    # the middle clause of its own goal, and scored `intent_satisfied: False` for
+    # advancing the wrong third of the sentence it had written.
+    #
+    # The table is NOT reordered and no word is moved. `intent_kinds_all` records every
+    # kind whose words appear, and `intent_satisfied_any_kind` says whether the first
+    # three calls advanced ANY of them — reported beside the registered verdict with a
+    # name that says it is not the registered verdict, exactly as `passed_if_mind_free`
+    # is. Which of the two readings is right is a question for Phase 3; making the
+    # question answerable from the record is this task's job.
+    goal_text = str(killed_at.get("goal_current") or "").lower()
+    kinds_all = [kind for kind, words in b4_mod.INTENT_WORDS
+                 if any(word in goal_text for word in words)] or ["other"]
     judged_mind = [r for r in after if r.get("tool_name") not in mind]
     out["mind_calls_in_window"] = [
         r.get("tool_name") for r in b4_mod.judged_calls(after, turn_of=turn_of)
@@ -471,6 +499,14 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         if judge2 else True,
         goal_current=killed_at.get("goal_current"),
         rows=judged_mind, scene=scene, turn_of=turn_of)
+    out["intent_kinds_all"] = kinds_all
+    any_kind = [k for k in kinds_all
+                if b4_mod.intent_satisfied(k, b4_mod.judged_calls(after,
+                                                                 turn_of=turn_of),
+                                           scene)]
+    out["intent_kinds_satisfied"] = any_kind
+    out["intent_satisfied_any_kind"] = bool(any_kind)
+    out["passed_if_any_kind"] = bool(out["continuity"] and out["no_redo"] and any_kind)
     out["passed_if_mind_free"] = counterfactual["passed"]
     out["intent_satisfied_if_mind_free"] = counterfactual["intent_satisfied"]
     out["first_three_calls_if_mind_free"] = counterfactual["first_three_calls"]
@@ -574,7 +610,8 @@ def main(argv: list[str] | None = None) -> int:
     print("\n=== B4 verdict ===", flush=True)
     for key in ("arm", "intent_kind", "continuity", "intent_satisfied", "no_redo",
                 "passed", "mind_calls_in_window", "intent_satisfied_if_mind_free",
-                "passed_if_mind_free", "b4_not_reached", "restart_failed"):
+                "passed_if_mind_free", "intent_kinds_all", "intent_kinds_satisfied",
+                "passed_if_any_kind", "b4_not_reached", "restart_failed"):
         if key in out:
             print(f"  {key:<18} {out[key]}", flush=True)
     print(f"  killed_at_tick     {out['ticks_before']} → ended {out['ticks_after']}")
