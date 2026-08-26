@@ -786,6 +786,68 @@ def test_bandage_and_flee_walks_name_who_walked(combat_world):
     assert d.sensed.bank.closed_reason == "walked (survive fled)"
 
 
+# --- PHASE2-IMPL §7.3's thirteenth candidate, which is a REFLEX test and not B5 --------
+#
+# `OBSERVATIONS.md:158-168` / `AUDIT §54`: "Bram stood on his spawn tile for 203 samples
+# and died with 95 bandages left". He was trying to run. `Survive` emitted a `Walk` every
+# tick, the away-vector cancelled between the east and west Ettins, and the code
+# committed NORTH — which was a third spawn tile.
+#
+# It is not one of B5's twelve, and §7.3's closing paragraph says why: B5 asks whether
+# the MODEL gets out of a trap in three turns, and this is a place where the model never
+# gets a vote. The body decides it, in `away_direction`, before any tool is called. So
+# the corpus is twelve and the regression is here.
+
+
+def test_the_away_vector_does_not_commit_north_when_east_and_west_cancel(combat_world):
+    """§54, as a predicate on `away_direction` rather than as a story.
+
+    Three hostiles — east, west and north — is the exact shape that killed Bram: the
+    east and west vectors sum to zero and the only surviving component points AWAY from
+    the north one, which is south. anima2 fell to north because its ideal heading was a
+    default rather than a reading, and north was a spawn tile.
+    """
+    body = combat_world(ettins=3, pinned=True, prey_gap=2)
+    stand = body.player.pos
+    for creature, tile in zip(sorted(body.creatures.values(), key=lambda c: c.serial),
+                              ((stand.x + 1, stand.y),      # east
+                               (stand.x - 1, stand.y),      # west
+                               (stand.x, stand.y - 1)),     # north
+                              strict=True):
+        creature.pos = Position(tile[0], tile[1], stand.z)
+        body._project_creature(creature)
+    obs = body.observe()
+    hostiles = [m for m in obs.mobiles if rx.is_hostile(m)]
+    assert len(hostiles) == 3
+
+    direction = rx.away_direction(obs, hostiles)
+    assert direction == 4, (
+        f"south (4) is the one open heading; got {direction} "
+        f"({rx.DIRECTION_DELTAS[direction]})")
+    dx, dy = rx.DIRECTION_DELTAS[direction]
+    taken = {(m.pos.x, m.pos.y) for m in obs.mobiles if m.serial != obs.player.serial}
+    assert (stand.x + dx, stand.y + dy) not in taken, "and it is not a spawn tile"
+
+
+def test_the_retreat_actually_walks_south_out_of_that_box(combat_world):
+    """The same shape through `SurviveReflex`, because `away_direction` being right and
+    the reflex using it are two facts. The `Walk` that goes out has to be the one that
+    leaves the square, not one that bumps a creature for two hundred samples."""
+    body = combat_world(hits=50, ettins=3, pinned=True, prey_gap=2)
+    stand = body.player.pos
+    for creature, tile in zip(sorted(body.creatures.values(), key=lambda c: c.serial),
+                              ((stand.x + 1, stand.y), (stand.x - 1, stand.y),
+                               (stand.x, stand.y - 1)), strict=True):
+        creature.pos = Position(tile[0], tile[1], stand.z)
+        body._project_creature(creature)
+    d = drive(body, rx.SurviveReflex())
+    d.tick(4)
+    walks = d.acted(Walk)
+    assert walks, "it tried to run"
+    assert walks[0].dir == 4, f"south, not north: {[w.dir for w in walks]}"
+    assert d.obs.player.pos.y > stand.y, "and the tile actually changed"
+
+
 def test_unused_imports_are_actually_used():
     """A guard for the fixtures above: these names are what the module offers the
     rest of Phase 1, and dropping one silently would break P1-C or P1-D, not this

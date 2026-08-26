@@ -8,7 +8,9 @@ belong nowhere else:
 
 **A serial the observation has never shown is refused before it is sent.** The shard
 answers a bad serial with silence, so the model would learn nothing from trying. The
-refusal names the tool that fixes it (`call look`).
+refusal names the tool that fixes it (`call look`) — unless the observation can say
+what happened to it. A serial that has left `mobiles` and has a `corpse_of` link
+naming it did not go unknown, it DIED, and `_serial` says so instead (D8, §7.6).
 
 **`ok=False` means the harness failed, not the world.** `blocked`, `timeout`,
 `bounced`, `refused` are all *information* — the run went as it went — and marking them
@@ -169,6 +171,18 @@ def _serial(ctx: ToolCtx, args: dict, key: str) -> tuple[int | None, ToolResult 
                                 outcome=Outcome("schema_rejected", text))
     snap = ctx.snapshot()
     if serial not in act.known_serials(snap):
+        corpse = _corpse_of(snap, serial)
+        if corpse is not None:
+            # D8 (`RUNS.md:1457`, PHASE2-IMPL §7.6). The report showed this serial and
+            # it died in the four hundred milliseconds since. `refused` would be a lie
+            # about who said no — nothing refused anything, the thing is dead — and it
+            # would send the model back to `look` for a fact the observation is already
+            # carrying. `no_change` is the honest kind: `classify.py`'s check (a) fires
+            # when a `REASONED_KINDS` result CONTRADICTS the report, and "it is dead and
+            # its corpse is here" is newer than the report, not contrary to it.
+            text = _already_dead(snap, serial, corpse)
+            return None, ToolResult(ok=True, text=text,
+                                    outcome=Outcome("no_change", text))
         # One phrasing, carried by both the Outcome and the result: the report quotes
         # the Outcome into `[last actions]` and the model reads the result, and the two
         # saying different things about the same refusal is how a transcript stops
@@ -177,6 +191,42 @@ def _serial(ctx: ToolCtx, args: dict, key: str) -> tuple[int | None, ToolResult 
                 "not in current observation — call look")
         return None, ToolResult(ok=True, text=text, outcome=Outcome("refused", text))
     return serial, None
+
+
+def _corpse_of(snap: Any, serial: int) -> Any | None:
+    """The corpse item this serial left behind, or `None` (D8, §7.6).
+
+    `obs.corpse_of` is the 0xAF link — `(corpse, killed)` — and it is the ONLY place an
+    observation says a mobile that is no longer in `mobiles` was alive a moment ago. The
+    link is trusted for the identity and `obs.items` for the position, because a link
+    whose corpse has already decayed out of `items` is a fact about the past and not a
+    tile the model can walk to.
+    """
+    obs = getattr(snap, "obs", None)
+    if obs is None:
+        return None
+    for link in getattr(obs, "corpse_of", ()) or ():
+        if link.killed == serial:
+            item = next((i for i in obs.items if i.serial == link.corpse), None)
+            if item is not None:
+                return item
+    return None
+
+
+def _already_dead(snap: Any, serial: int, corpse: Any) -> str:
+    """`0x… is already dead — its corpse 0x… is at (x,y), N tiles away`.
+
+    The distance is here rather than left to the model because the next move after
+    this sentence is `loot`, and `loot` refuses past two tiles (§4).
+    """
+    text = (f"no_change: {act.hex_serial(serial)} is already dead — its corpse "
+            f"{act.hex_serial(corpse.serial)} is at ({corpse.pos.x},{corpse.pos.y})")
+    obs = getattr(snap, "obs", None)
+    player = getattr(obs, "player", None)
+    if player is not None:
+        dist = chebyshev(player.pos, corpse.pos)
+        text += f", {dist} tile{'' if dist == 1 else 's'} away"
+    return text
 
 
 def _budget(ctx: ToolCtx, activity: Any, seconds: float) -> Any:

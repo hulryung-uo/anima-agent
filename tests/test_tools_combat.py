@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import functools
 import queue
+import time
 
 import jsonschema
 import pytest
@@ -42,6 +43,7 @@ from anima_agent.anima2.contract import (
     Position,
     ShopBuyEntry,
 )
+from anima_agent.anima2.geometry import chebyshev
 from anima_agent.anima2.mock_ext import (
     ETTIN_SERIALS,
     STOCK_SERIAL_BASE,
@@ -752,3 +754,78 @@ def test_no_world_outcome_is_ever_an_error(bench):
     ]
     assert all(r.ok for r in results), [head(r) for r in results]
     assert {r.outcome.kind for r in results} == {"refused"}
+
+
+# --- D8: the serial the report showed died in the four hundred milliseconds since ---------
+#
+# `RUNS.md:1457`, registered on B1 day 2 and left alone until the benchmark was over.
+# PHASE2-IMPL §7.6 is where it gets paid, and the fix is in the shared helper
+# (`tools/v0.py::_serial`) rather than in `attack`, because every tool that takes a
+# serial has the same hole.
+
+
+def test_attacking_something_that_just_died_says_so_and_names_its_corpse(bench):
+    """D8. `mobiles` no longer has it and `corpse_of` does — that is not "unknown".
+
+    `no_change` rather than `refused`, and the distinction is not cosmetic. `refused`
+    means the world said no and sends the model back to `look` for a fact the
+    observation is already carrying; `no_change` means it is already so. It also keeps
+    `scripts/classify.py`'s check (a) quiet, correctly: (a) fires when a
+    `REASONED_KINDS` result contradicts the report, and "it is dead and here is its
+    corpse" is NEWER than the report rather than contrary to it (§7.6).
+    """
+    runner, loop, body = bench(ettins=1, pinned=True)
+    corpse = kill_the_ettin(runner, loop)
+    obs = loop.snapshot().obs
+    assert not any(m.serial == ETTIN_SERIALS[0] for m in obs.mobiles), (
+        "the premise: the thing is out of the observation")
+    assert any(link.killed == ETTIN_SERIALS[0] for link in obs.corpse_of)
+
+    result = runner.dispatch("attack", {"serial": ETTIN, "max_seconds": None})
+    assert result.ok, "a fact about the world is not a harness error"
+    assert result.outcome.kind == "no_change"
+    item = next(i for i in obs.items if i.serial == int(corpse, 16))
+    dist = chebyshev(obs.player.pos, item.pos)
+    assert head(result) == (
+        f"no_change: {ETTIN} is already dead — its corpse {corpse} is at "
+        f"({item.pos.x},{item.pos.y}), {dist} tile{'' if dist == 1 else 's'} away")
+
+
+def test_a_serial_with_no_corpse_behind_it_is_still_refused(bench):
+    """The other half of D8, and the reason the repair is narrow: only a serial the
+    observation can account for gets the new sentence. Everything else is what it
+    always was — unknown, and `look` is the tool that fixes it."""
+    runner, loop, body = bench(ettins=1, pinned=True)
+    result = runner.dispatch("attack", {"serial": "0x0BADBEEF", "max_seconds": None})
+    assert result.ok and result.outcome.kind == "refused"
+    assert head(result) == ("unknown serial 0x0BADBEEF: not in current observation — "
+                            "call look")
+
+
+def test_the_corpse_has_to_still_be_there_for_the_new_sentence(bench):
+    """A `corpse_of` link whose corpse has decayed out of `items` is a fact about the
+    past, not a tile to walk to — so it falls back to the refusal rather than naming a
+    position nobody can reach."""
+    runner, loop, body = bench(ettins=1, pinned=True)
+    corpse = kill_the_ettin(runner, loop)
+    body.items.pop(int(corpse, 16), None)          # decayed; the link stays behind
+    for _ in range(200):                           # ...and the loop has seen it go
+        if not any(i.serial == int(corpse, 16) for i in loop.snapshot().obs.items):
+            break
+        time.sleep(0.01)
+    result = runner.dispatch("attack", {"serial": ETTIN, "max_seconds": None})
+    assert result.ok and result.outcome.kind == "refused"
+    assert head(result).startswith(f"unknown serial {ETTIN}:")
+
+
+def test_every_tool_that_takes_a_serial_gets_the_same_answer(bench):
+    """The repair is in `_serial`, so `loot` and `use` say it too. That is the point of
+    fixing the helper: §7.6's tape was `attack`, but nothing about the hole was."""
+    runner, loop, body = bench(ettins=1, pinned=True)
+    kill_the_ettin(runner, loop)
+    for name, args in (("loot", {"corpse": ETTIN, "what": None}),
+                       ("use", {"serial": ETTIN}),
+                       ("equip", {"serial": ETTIN, "layer": None})):
+        result = runner.dispatch(name, args)
+        assert result.outcome.kind == "no_change", (name, head(result))
+        assert "is already dead — its corpse" in head(result), name

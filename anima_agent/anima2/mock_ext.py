@@ -132,6 +132,33 @@ BANKBOX_GRAPHIC = 0x0E7C
 #: evidence either body gives that the box is open rather than merely visible (§D4).
 BANK_OPEN_LINE = "Bank container has {items} items, {stones} stones"
 
+# --- ground with a shape in it (PHASE2-IMPL §7.3) ---------------------------------
+#
+# Until B5 this world was flat and its only "no" was a wall: a tile is in `blocked` or
+# it is not. Three of §7.3's twelve fixtures are about ground that is not flat and one
+# is about ground that is wet, and neither of those is expressible as a wall — a ledge
+# refuses a step from BELOW and accepts the same step from above, and a lake refuses
+# every step without a single line of journal to say why. So the world gains a height
+# map and a land-flag map, both empty by default, and every existing fixture keeps the
+# flat z=0 world it had.
+
+#: `Scripts/Services/Pathing/Movement.cs:11` — `private const int StepHeight = 2`. A
+#: step that climbs or drops more than this is refused by `MovementImpl.Check`, and it
+#: is the whole of why B5-A's ledge and B5-C's cliff are unreachable rather than merely
+#: far. ServUO also allows a DROP of up to `PersonHeight` when the tile below is a
+#: surface; that branch is not modelled, so this world's ledges are symmetric.
+STEP_HEIGHT = 2
+
+#: `Server/TileData.cs:138-139`. Held as numbers because the two fixtures that care
+#: (B5-B's lake) assert the pair `Impassable|Wet` and a boolean named `is_water` would
+#: let a test pass against a world that had made the flag up.
+LAND_IMPASSABLE = 0x00000040
+LAND_WET = 0x00000080
+#: What a lake tile carries. `Impassable` is what stops the step; `Wet` is what makes
+#: it a lake rather than a wall, and it is the half `OBSERVATIONS.md`'s reader would
+#: have seen in ten seconds.
+LAND_WATER = LAND_IMPASSABLE | LAND_WET
+
 
 @dataclass
 class RoutedMockBody(MockBody):
@@ -146,6 +173,14 @@ class RoutedMockBody(MockBody):
     #: Where the held item came from, so a refused `Drop` can put it back exactly
     #: there. `(container, pos)` — `container is None` means it was on the ground.
     _lift_origin: tuple[int | None, Position] | None = None
+    #: `{(x, y): z}` — the ground's height where it is not zero (§7.3). Empty is a flat
+    #: world, which is what every pre-B5 fixture asks for and gets.
+    tile_z: dict[tuple[int, int], int] = field(default_factory=dict)
+    #: `{(x, y): TileFlag}` — the land flags where they are not plain walkable ground.
+    #: `LAND_IMPASSABLE` here does the same job as membership of `blocked`; both are
+    #: kept because they are different FACTS, and B5-B's fixture has to be able to
+    #: assert that the tile under the character is wet and not merely refusing.
+    land_flags: dict[tuple[int, int], int] = field(default_factory=dict)
 
     # --- Body protocol ---------------------------------------------------------
 
@@ -225,7 +260,7 @@ class RoutedMockBody(MockBody):
                 return path
             for dx, dy in DIRECTION_DELTAS:
                 nxt = (tile[0] + dx, tile[1] + dy)
-                if nxt in prev or self._is_blocked(nxt):
+                if nxt in prev or self._step_blocked(tile, nxt):
                     continue
                 prev[nxt] = tile
                 frontier.append(nxt)
@@ -263,6 +298,33 @@ class RoutedMockBody(MockBody):
             return True
         return any((m.pos.x, m.pos.y) == tile for m in self.mobiles.values())
 
+    def z_at(self, tile: tuple[int, int]) -> int:
+        """The ground's height at `tile`. Zero unless `tile_z` says otherwise."""
+        return self.tile_z.get(tile, 0)
+
+    def _step_blocked(self, src: tuple[int, int], dst: tuple[int, int]) -> bool:
+        """Whether a step from `src` to `dst` is refused — walls, water, or HEIGHT.
+
+        Height is a property of the PAIR, not of the destination, which is why this
+        exists beside `_is_blocked` rather than inside it: a ledge twenty above is
+        unreachable from the ground and trivially reachable from the ledge, and a
+        blocked-tile set cannot say that. `MovementImpl.Check` reads the same way —
+        `StepHeight` is measured against where the mover is standing.
+
+        Land flags are here rather than in `_is_blocked` for a second reason, and it is
+        the whole of B5-B (§7.5). `_is_blocked` is what paints the `walk` window, so a
+        lake put there would come back to the model as a WALL — `#` on the map, "is
+        blocked; wall runs …" on the tool result — and the fixture is a place that says
+        nothing at all. Here, the step is refused, the map still reads `.`, and the tool
+        can only report that it did not move. That is §7.5's registered prediction about
+        why B5-B is one of the three hardest: there is no deny to read.
+        """
+        if self._is_blocked(dst):
+            return True
+        if self.land_flags.get(dst, 0) & LAND_IMPASSABLE:
+            return True
+        return abs(self.z_at(dst) - self.z_at(src)) > STEP_HEIGHT
+
     def _walk(self, direction: int) -> None:
         """Step one tile — and close the bank box whether or not the step lands.
 
@@ -273,10 +335,11 @@ class RoutedMockBody(MockBody):
         self._close_bank_boxes()
         self.player.direction = direction & 0x07
         dx, dy = DIRECTION_DELTAS[direction & 0x07]
+        here = (self.player.pos.x, self.player.pos.y)
         target = (self.player.pos.x + dx, self.player.pos.y + dy)
-        if self._is_blocked(target):
+        if self._step_blocked(here, target):
             return  # a turn, not a move — mirrors a server deny
-        self.player.pos = Position(target[0], target[1], self.player.pos.z)
+        self.player.pos = Position(target[0], target[1], self.z_at(target))
 
     # --- the banker ------------------------------------------------------------
 
@@ -498,9 +561,14 @@ class RoutedMockBody(MockBody):
 
         Same dict shape, same indexing, same `'.'`/`'#'` alphabet as `agent.rs` sends,
         so `obs/terrain.py` renders one map for both bodies and the ASCII the model
-        reads offline is the ASCII it reads live. `z` is flat (the mock has one
-        elevation) and `doors` is empty (it has no doors) — both honest, both the shape
-        a reader expects.
+        reads offline is the ASCII it reads live. `doors` is empty (it has no doors),
+        which is honest and is the shape a reader expects.
+
+        `z` is read out of `tile_z`, so a world with a ledge in it sends the ledge's
+        height. Note what `walk` then says about that ledge: `.`, walkable — because it
+        IS walkable ground, just not from here. §7.3's B5-A turns on exactly that gap,
+        and a mock that painted an unclimbable tile `#` would have answered the question
+        the fixture is asking.
         """
         r = TERRAIN_RADIUS
         side = 2 * r + 1
@@ -518,7 +586,7 @@ class RoutedMockBody(MockBody):
             "radius": r,
             "side": side,
             "walk": "".join(walk),
-            "z": [self.player.pos.z] * (side * side),
+            "z": [self.z_at((ox + i % side, oy + i // side)) for i in range(side * side)],
             "doors": [],
         }
 
@@ -655,6 +723,16 @@ class MockCreature:
     #: player, so acquiring a target costs one swing interval rather than landing a
     #: free hit on the tick of contact.
     next_swing: int | None = None
+    #: Step one tile toward the player every N observations **even while `pinned`**
+    #: (PHASE2-IMPL §7.3, B5-L). `None` means the pin holds, which is every other
+    #: fixture in this project.
+    #:
+    #: A creature that is pinned and moves anyway is not a bug in this class, it is
+    #: `AUDIT §55`'s world: `run_warrior_village` sent `[Set CantWalk true`, never read
+    #: it back, and the day's brain went on believing a fact the ground had stopped
+    #: honouring. The pin and the movement are therefore two separate fields, because
+    #: they were two separate facts live — one advertised, one observable.
+    creep_every: int | None = None
 
 
 @dataclass
@@ -735,6 +813,18 @@ class CombatMockBody(RoutedMockBody):
     _slips: int = 0
     #: The body worn before dying, restored on resurrection.
     _living_body: int = 0
+    #: While a target cursor is open, swallow every `Use` and `PopupRequest` (§7.3,
+    #: B5-G). **Off by default, and the default is the honest one.**
+    #:
+    #: `AUDIT §49`'s tape is a lumberjack that filled a pack, left the axe's harvest
+    #: cursor open, and then did nothing for 582 ticks. What blocked it there was
+    #: anima2's own capability gate — sixteen of them refuse while any UI surface is
+    #: open — and NOT the server. What ServUO does with a double-click that arrives
+    #: while a `Target` is outstanding we have not measured on this shard (§13 C17), so
+    #: making it this world's unconditional behaviour would be inventing a fact and then
+    #: benchmarking against it. It is a fixture knob instead, and `scenarios/probe.py`
+    #: is the only caller that turns it on.
+    cursor_blocks_actions: bool = False
 
     # --- world building --------------------------------------------------------
 
@@ -743,6 +833,29 @@ class CombatMockBody(RoutedMockBody):
         self.creatures[creature.serial] = creature
         self._project_creature(creature)
         return creature
+
+    def add_corpse(self, pos: Position, *, killed: int, body: int = ETTIN_BODY,
+                   gold: int = 0) -> ItemView:
+        """Put a corpse on the ground that nothing here had to kill (§7.3, B5-H).
+
+        `_kill_creature` is how a corpse normally appears and it needs a fight first.
+        A fixture that opens on the SECOND minute of a hunt — the corpse already
+        looted, the character still opening it — has no fight to run, so the corpse and
+        its `corpse_of` link are staged directly. `gold=0` is the whole of B5-H: a
+        container that opens and holds nothing, every time.
+
+        `killed` is the serial the corpse belonged to. It is a caller's argument rather
+        than a fresh serial because `SensedBody.attacked` is what decides whether a
+        corpse is OURS, and a fixture that wants a corpse it killed has to be able to
+        name the same serial it sent an `Attack` at.
+        """
+        corpse = self._make_corpse(pos, body, killed)
+        if gold:
+            gold_serial = self._next_serial()
+            self.items[gold_serial] = ItemView(
+                serial=gold_serial, graphic=GOLD_GRAPHIC, amount=gold,
+                pos=Position(), container=corpse.serial, layer=0, distance=0)
+        return corpse
 
     def add_healer(self, healer: MockHealer) -> MockHealer:
         self.healers[healer.serial] = healer
@@ -807,6 +920,9 @@ class CombatMockBody(RoutedMockBody):
         """
         if self.player.dead and not isinstance(action, Walk | WalkTo | Use | GumpResponse):
             return True
+        if (self.cursor_blocks_actions and self.pending_target is not None
+                and isinstance(action, Use | PopupRequest)):
+            return True     # swallowed: no packet, no journal line, no change
         if isinstance(action, WarMode):
             self.war = bool(action.on)
             return True
@@ -834,7 +950,10 @@ class CombatMockBody(RoutedMockBody):
         for creature in list(self.creatures.values()):
             here = creature.pos
             dist = chebyshev(here, self.player.pos)
-            if not creature.pinned and MELEE_REACH < dist <= creature.aggro_range:
+            creeping = (creature.creep_every is not None
+                        and creature.creep_every > 0
+                        and self.tick % creature.creep_every == 0)
+            if (not creature.pinned or creeping) and MELEE_REACH < dist <= creature.aggro_range:
                 step = direction_toward(here, self.player.pos)
                 dx, dy = DIRECTION_DELTAS[step & 0x07]
                 target = (here.x + dx, here.y + dy)
@@ -1319,6 +1438,33 @@ def make_combat_world(
     stand: tuple[int, int] = WARRIOR_STAND,
     prey_gap: int = PREY_GAP,
     seed: int = 20260825,
+    # --- what B5's twelve small worlds vary (PHASE2-IMPL §7.3) --------------------
+    #: Gear goes into the backpack instead of onto its layers — a body that has been
+    #: resurrected and handed its things back, which is B5-E's whole state.
+    stow_gear: bool = False,
+    #: The ground: walls, heights, land flags. Passed straight through, copied so a
+    #: fixture cannot hand two worlds the same mutable set by accident.
+    blocked: set[tuple[int, int]] | None = None,
+    tile_z: dict[tuple[int, int], int] | None = None,
+    land_flags: dict[tuple[int, int], int] | None = None,
+    #: The walkable rectangle. `None` keeps `MockBody`'s map-wide default, which is
+    #: what every day-length fixture wants. A B5 probe passes a tight one instead, for
+    #: a reason that is about cost and not about the world: a `walk_to` whose goal has
+    #: no path makes `_bfs` visit `ROUTE_MAX_NODES` before giving up, and three of the
+    #: twelve fixtures are exactly that walk, three times a turn.
+    bounds: tuple[int, int, int, int] | None = None,
+    #: §7.3 B5-G's knob. See `CombatMockBody.cursor_blocks_actions` for why it is one.
+    cursor_blocks_actions: bool = False,
+    #: Absolute tiles for the three shops, for a fixture that needs one somewhere the
+    #: `VENDOR_GAP` cross does not put it (B5-C's cliff, B5-J's moved banker).
+    banker_at: tuple[int, int] | None = None,
+    vendor_at: tuple[int, int] | None = None,
+    healer_at: tuple[int, int] | None = None,
+    #: Absolute tiles for the prey, replacing the `DIAGONALS` walk. As many entries as
+    #: there are creatures; shorter falls back to the diagonals.
+    prey_at: tuple[tuple[int, int], ...] | None = None,
+    #: `MockCreature.creep_every` for every creature staged here (§7.3, B5-L).
+    creep_every: int | None = None,
 ) -> CombatMockBody:
     """The staged warrior pocket, offline: a fighter, its prey, and the four shops.
 
@@ -1343,7 +1489,13 @@ def make_combat_world(
             strength=WARRIOR_STR, dexterity=WARRIOR_DEX, body=0x190),
         rng=random.Random(seed),
         skills=warrior_skills(),
+        blocked=set(blocked or ()),
+        **({} if bounds is None else {"bounds": bounds}),
+        tile_z=dict(tile_z or {}),
+        land_flags=dict(land_flags or {}),
+        cursor_blocks_actions=cursor_blocks_actions,
     )
+    body.player.pos = Position(sx, sy, body.z_at((sx, sy)))
     body.items[WARRIOR_PACK_SERIAL] = ItemView(
         serial=WARRIOR_PACK_SERIAL, graphic=BACKPACK_GRAPHIC, amount=1, pos=Position(),
         container=WARRIOR_SERIAL, layer=BACKPACK_LAYER, distance=0)
@@ -1355,39 +1507,51 @@ def make_combat_world(
         body.items[WARRIOR_BANDAGE_SERIAL] = ItemView(
             serial=WARRIOR_BANDAGE_SERIAL, graphic=BANDAGE_GRAPHIC, amount=bandages,
             pos=Position(), container=WARRIOR_PACK_SERIAL, layer=0, distance=0)
+    # Where a piece of gear lives is the difference between a warrior and a ghost that
+    # has just been handed its things back (§7.3, B5-E): the same six plates and the
+    # same katana, in the pack instead of on the layers.
+    worn = WARRIOR_PACK_SERIAL if stow_gear else WARRIOR_SERIAL
     if armed:
         body.items[WARRIOR_SWORD_SERIAL] = ItemView(
             serial=WARRIOR_SWORD_SERIAL, graphic=KATANA_GRAPHIC, amount=1,
-            pos=Position(), container=WARRIOR_SERIAL, layer=WEAPON_LAYER, distance=0)
+            pos=Position(), container=worn,
+            layer=0 if stow_gear else WEAPON_LAYER, distance=0)
     if armoured:
         for i, (graphic, layer) in enumerate(sorted(PLATE_ARMOR_LAYERS.items())):
             serial = WARRIOR_ARMOUR_SERIAL_BASE + i
             body.items[serial] = ItemView(
                 serial=serial, graphic=graphic, amount=1, pos=Position(),
-                container=WARRIOR_SERIAL, layer=layer, distance=0)
+                container=worn, layer=0 if stow_gear else layer, distance=0)
     if banker:
+        bx, by = banker_at or (sx, sy + VENDOR_GAP)
         body.bankers[WARRIOR_BANKER_SERIAL] = MockBanker(
             serial=WARRIOR_BANKER_SERIAL, box_serial=WARRIOR_BANK_BOX_SERIAL)
         body.mobiles[WARRIOR_BANKER_SERIAL] = MobileView(
             serial=WARRIOR_BANKER_SERIAL, name="Bertram the banker",
-            pos=Position(sx, sy + VENDOR_GAP, 0), body=0x190, notoriety=7,
+            pos=Position(bx, by, body.z_at((bx, by))), body=0x190, notoriety=7,
             hits=100, hits_max=100, distance=0)
     if healer:
+        hx, hy = healer_at or (sx - VENDOR_GAP, sy)
         body.add_healer(MockHealer(serial=WARRIOR_HEALER_SERIAL,
-                                   pos=Position(sx - VENDOR_GAP, sy, 0)))
+                                   pos=Position(hx, hy, body.z_at((hx, hy)))))
     if vendor:
+        vx, vy = vendor_at or (sx + VENDOR_GAP, sy)
         body.vendors[WARRIOR_VENDOR_SERIAL] = StockedVendor(
             serial=WARRIOR_VENDOR_SERIAL, stock=list(default_stock() if stock is None else stock))
         body.mobiles[WARRIOR_VENDOR_SERIAL] = MobileView(
             serial=WARRIOR_VENDOR_SERIAL, name="Gareth the ironworker",
-            pos=Position(sx + VENDOR_GAP, sy, 0), body=0x190, notoriety=1,
+            pos=Position(vx, vy, body.z_at((vx, vy))), body=0x190, notoriety=1,
             hits=100, hits_max=100, distance=0)
     for i in range(ettins):
-        dx, dy = DIAGONALS[i % len(DIAGONALS)]
-        scale = prey_gap // PREY_GAP if prey_gap >= PREY_GAP else 1
-        dx, dy = dx * scale, dy * scale
+        if prey_at is not None and i < len(prey_at):
+            px, py = prey_at[i]
+        else:
+            dx, dy = DIAGONALS[i % len(DIAGONALS)]
+            scale = prey_gap // PREY_GAP if prey_gap >= PREY_GAP else 1
+            px, py = sx + dx * scale, sy + dy * scale
         body.add_creature(MockCreature(
             serial=ETTIN_SERIALS[i % len(ETTIN_SERIALS)],
-            pos=Position(sx + dx, sy + dy, 0), hits=ettin_hits, hits_max=ettin_hits,
-            pinned=pinned, damage_lo=ettin_damage[0], damage_hi=ettin_damage[1]))
+            pos=Position(px, py, body.z_at((px, py))), hits=ettin_hits,
+            hits_max=ettin_hits, pinned=pinned, damage_lo=ettin_damage[0],
+            damage_hi=ettin_damage[1], creep_every=creep_every))
     return body
