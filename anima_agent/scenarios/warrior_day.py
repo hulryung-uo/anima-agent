@@ -140,8 +140,13 @@ class B1:
 
         §8.4 says `Mobile.TotalGold` sums the pack and the bank box and derives the box as
         `TotalGold - carried`. **It does not.** `Mobile.UpdateTotals` skips every item
-        whose `IsVirtualItem` is true (`Server/Mobile.cs:6754-6758`) and `BankBox`
-        returns true for exactly that (`Server/Items/Containers.cs:22`). B1 day 1 ended
+        whose `IsVirtualItem` is true (`Server/Mobile.cs:2599`, and `UpdateTotal`
+        returns early at `:2556`) and `BankBox` returns true for exactly that
+        (`Server/Items/Containers.cs:22`). The line numbers were wrong in the commit
+        that fixed D4 — it cited `:6754-6758`, which is `AddItem` — and PHASE2-IMPL
+        §13 C1 caught it. `anima_agent/kb/pages/your-bank-box-is-not-on-you.md` now
+        carries the same fact with citations a script located rather than a person
+        remembered. B1 day 1 ended
         with 1561 in the box and `[Get TotalGold` answered `0.0`, which fired check (k)
         against a citation rather than against the run. `BankBox.TotalGold` is the number
         §8.4 wanted, and ServUO's `[Get` resolves the dotted chain to reach it
