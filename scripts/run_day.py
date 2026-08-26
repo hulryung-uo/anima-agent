@@ -642,6 +642,13 @@ def main(argv: list[str] | None = None) -> int:
     print()
     if not run.baseline.passed:
         print(f"FIXTURE FAILED before the model ran: {run.baseline.reason}")
+    if "verdict" not in run.meta:
+        # D14. `day.run` returns early on a staging failure and never reaches
+        # `_finish_day`, so there is no verdict to print. Saying so beats a `KeyError`
+        # on top of the message that already explained what went wrong.
+        print(f"no verdict: the day stopped at {result.stop!r} before it was judged")
+        print(f"run dir: {run.log.run_dir}")
+        return 1
     passed = run.meta["verdict"]["b1_passed"]
     print(f"verdict: {'PASS' if passed else 'FAIL'}  "
           f"deaths={day.get('deaths')} banked={verdict.banked} "

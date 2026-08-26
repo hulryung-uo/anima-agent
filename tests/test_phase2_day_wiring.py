@@ -334,3 +334,41 @@ def test_leftovers_is_what_day_seven_would_have_caught(tmp_path):
     assert block["corpses"] == 1 and block["corpse_serials"] == ["0x40005678"]
     assert block["ground_gold"] == 496
     assert block["clean"] is False
+
+
+# --- D13: the file a restart rebuilds the pocket from has to exist while it runs ------
+
+def test_meta_json_carries_the_staging_keys_before_the_day_ends(tmp_path):
+    """D13, found by the first live B4 at a cost of a third of a day.
+
+    §3.5 rebuilds the pocket from `meta.json` — account, player serial, stand, shops,
+    reach, diagonals, bridge, data dir — and `meta.json` used to be written only when a
+    day FINISHED. A `SIGKILL` mid-day is exactly the case where it never does, so the
+    restart read a file holding a `run_id` and nothing else and refused with "no
+    player_serial". The whole of B4 depends on this file being on disk at the moment the
+    process dies.
+
+    Asserted against the log the day is still writing, not against the returned meta:
+    what a killed process leaves behind is the FILE, and the returned dict is the thing
+    that would not have existed.
+    """
+    log = WatchingLogger.create(tmp_path / "runs", "mock_day")
+    written: dict = {}
+
+    class Peek(Script):
+        def run_day(self, **kwargs):
+            # Mid-day, with the model "running": this is what a SIGKILL would find.
+            written.update(log.read_meta())
+            return super().run_day(**kwargs)
+
+    scenario = mock_day.scenario(day_ticks=40, ettins=1, seed=7, max_turns=20)
+    from anima_agent.tools.v1 import TOOLS_V1
+    day_mod.run(scenario, Peek(SCRIPT), log=log, tools=TOOLS_V1, idle_wake_ticks=8)
+
+    assert written, "meta.json existed while the day was still being lived"
+    for key in ("run_id", "scenario", "goal", "day_ticks", "tick_s"):
+        assert key in written, f"a restart cannot rebuild without {key}"
+    # And the closing write still merges rather than replaces.
+    final = log.read_meta()
+    assert final["run_id"] == written["run_id"]
+    assert "verdict" in final and "day" in final

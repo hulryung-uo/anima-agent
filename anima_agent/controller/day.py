@@ -1441,6 +1441,15 @@ def run(
                       verdict=failed, baseline=failed, running_max=0, log=log,
                       meta=log.read_meta(), day={})
     meta.update(staged)
+    # D13, found by the first live B4. §3.5 rebuilds the pocket from `meta.json` —
+    # account, player serial, stand, shops, reach, diagonals, bridge, data dir — and
+    # `meta.json` was only written when a day FINISHED. A `SIGKILL` at tick 301 is
+    # precisely the case where it never does, so the restart read a file with a `run_id`
+    # and nothing else and refused with "no player_serial". The whole of B4 depends on
+    # this file existing at the moment the process dies, so it is written the moment the
+    # pocket exists and again at the end. `RunLogger.meta` merges, so the closing write
+    # is unaffected.
+    log.meta(meta)
 
     sensed = SensedBody(body, tick_s=scenario.tick_s)
     if reflexes is None:
