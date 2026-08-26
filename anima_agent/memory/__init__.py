@@ -34,21 +34,31 @@ from .limits import (
     TEXT_MAX,
     TOTAL_MAX,
 )
+from .deeds import DEED_KINDS, Deed, DeedsLog
 from .store import (
+    GOAL_KIND_DEFAULT,
+    GOAL_KINDS,
     KINDS,
     OPENING_MAX_CHARS,
     OPS,
+    REPORT_MAX_CHARS,
     WAKE_MAX_CHARS,
     Goal,
     MemoryStore,
     WriteResult,
     active,
+    derived_kinds,
     set_active,
 )
 
 __all__ = [
     "AUTHORS",
+    "DEED_KINDS",
+    "Deed",
+    "DeedsLog",
     "EVIDENCE_MAX",
+    "GOAL_KINDS",
+    "GOAL_KIND_DEFAULT",
     "GOAL_TEXT_MAX",
     "Frontmatter",
     "FrontmatterError",
@@ -60,10 +70,12 @@ __all__ = [
     "MemoryStore",
     "OPENING_MAX_CHARS",
     "OPS",
+    "REPORT_MAX_CHARS",
     "TEXT_MAX",
     "TOTAL_MAX",
     "WAKE_MAX_CHARS",
     "WriteResult",
     "active",
+    "derived_kinds",
     "set_active",
 ]

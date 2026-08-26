@@ -476,3 +476,74 @@ def test_the_journal_is_past_tense_too():
         ),
     }
     assert classify_mod.classify_rows([row]) == []
+
+
+# --- (o): memory was on and barely reached the prompt (PHASE3-IMPL §1.2) ---------------
+
+def memory_meta(**memory) -> dict:
+    """A clean day's `meta.json` with a `memory` block a test can bend.
+
+    Same discipline `day_meta` states for (m): every day here is one no other check
+    would fire on, so a finding is a statement about (o) and not about the fixture.
+    """
+    meta = day_meta()
+    if memory:
+        meta["memory"] = memory
+    return meta
+
+
+def test_o_catches_the_day_b6_actually_ran():
+    """B6 measured `reached_messages == 2` — an opening and one corpse wake — against
+    53 and 64 tool calls, and then could not tell "memory did not help" from "memory
+    was barely there". §1.2's first failure branch: this day is re-run, not read."""
+    findings = classify_mod.classify_day(
+        memory_meta(enabled=True, arm="files", reached_messages=2,
+                    carried_in_report=0))
+    assert checks(findings) == ["o"]
+    detail = findings[0].detail
+    assert "reached 2 message(s)" in detail
+    assert "floor of 3" in detail
+    assert "re-run the day" in detail
+
+
+def test_o_is_quiet_on_a_day_that_carried_what_phase_two_already_carried():
+    """Three is "an opening and a wake happened at all", which is B6's own behaviour.
+
+    Deliberately NOT R-B's pass line of eight: a check that fired on every day short of
+    the experiment's target would be the classifier taking a side on the experiment.
+    """
+    assert classify_mod.MEMORY_REACHED_MIN == 3
+    assert classify_mod.classify_day(
+        memory_meta(enabled=True, arm="files", reached_messages=3)) == []
+    assert classify_mod.classify_day(
+        memory_meta(enabled=True, arm="files", reached_messages=11,
+                    carried_in_report=8)) == []
+
+
+def test_o_never_fires_on_the_arm_that_has_no_memory():
+    """`--memory none` is B6's control and every Phase 1 regression day (§0.2). A day
+    that was never given a memory cannot have failed to carry one — (m)'s rule, and it
+    is read first here for the same reason."""
+    assert classify_mod.classify_day(
+        memory_meta(enabled=False, arm="none")) == []
+    assert classify_mod.classify_day(
+        memory_meta(enabled=False, arm="none", reached_messages=0)) == []
+
+
+def test_o_is_silent_on_every_run_written_before_it_existed():
+    """A missing key is not a zero. B1's, B4's and B6's run directories have no
+    `reached_messages`, and none of them is a plumbing failure by construction."""
+    assert classify_mod.classify_day(memory_meta(enabled=True, arm="files")) == []
+    assert classify_mod.classify_day(day_meta()) == []
+
+
+def test_o_is_in_the_catalogue_and_reads_as_harness():
+    """§12's rule: any check firing makes the day `harness`, i.e. re-run and not counted."""
+    assert "o" in classify_mod.CATEGORIES
+    assert "plumbing" in classify_mod.CATEGORIES["o"]
+    result = classify_mod.Classification(
+        run_id="warrior_day-1", calls=54,
+        findings=classify_mod.classify_day(
+            memory_meta(enabled=True, arm="files", reached_messages=1)))
+    assert result.checks_hit == ["o"]
+    assert result.verdict_class == "harness"

@@ -254,9 +254,10 @@ def test_recall_k_is_bounded_by_the_schema(bench):
 
 def test_set_goal_replaces_current_and_files_the_old_one(bench):
     runner, store = bench()
-    runner.dispatch("set_goal", {"text": "kill three more ettins"})
+    runner.dispatch("set_goal", {"text": "kill three more ettins", "kind": "fight"})
     result = runner.dispatch("set_goal",
-                             {"text": "bank the 1466 gold I am carrying"})
+                             {"text": "bank the 1466 gold I am carrying",
+                              "kind": "bank"})
     assert head(result) == ('your goal is now: bank the 1466 gold I am carrying '
                             '(the previous one, "kill three more ettins", is filed '
                             'as abandoned)')
@@ -269,7 +270,8 @@ def test_set_goal_replaces_current_and_files_the_old_one(bench):
 def test_the_current_goal_is_machine_readable(bench):
     """§1.4: B4's verdict reads this block, so it is one sentence and not free text."""
     runner, store = bench()
-    runner.dispatch("set_goal", {"text": "bank the 1466 gold I am carrying"})
+    runner.dispatch("set_goal", {"text": "bank the 1466 gold I am carrying",
+                                 "kind": "bank"})
     goal = store.current_goal()
     assert goal.text == "bank the 1466 gold I am carrying"
     assert goal.run == store.run_id and goal.tick == 529
@@ -277,7 +279,8 @@ def test_the_current_goal_is_machine_readable(bench):
 
 def test_goal_done_moves_it_and_keeps_the_note(bench):
     runner, store = bench()
-    runner.dispatch("set_goal", {"text": "bank the 1466 gold I am carrying"})
+    runner.dispatch("set_goal", {"text": "bank the 1466 gold I am carrying",
+                                 "kind": "bank"})
     result = runner.dispatch("goal_done", {"note": "the box holds 1466 now"})
     assert head(result) == ('done: bank the 1466 gold I am carrying — '
                             '"the box holds 1466 now"')
@@ -293,7 +296,8 @@ def test_goal_done_with_no_goal_is_refused(bench):
 
 def test_a_goal_over_two_hundred_characters_is_a_schema_rejection(bench):
     runner, _store = bench()
-    result = runner.dispatch("set_goal", {"text": "x" * (limits.GOAL_TEXT_MAX + 1)})
+    result = runner.dispatch("set_goal", {"text": "x" * (limits.GOAL_TEXT_MAX + 1),
+                                          "kind": "other"})
     assert not result.ok and result.outcome.kind == "schema_rejected"
 
 
@@ -305,7 +309,7 @@ def test_without_a_store_the_verbs_refuse_in_a_sentence(bench):
     set_active(None)
     for name, args in (("remember", {"where": "lesson", "text": "x", "evidence": "y"}),
                        ("recall", {"query": "x", "k": None}),
-                       ("set_goal", {"text": "x"}),
+                       ("set_goal", {"text": "x", "kind": "other"}),
                        ("goal_done", {"note": "x"})):
         result = runner.dispatch(name, args)
         assert result.ok, f"{name} raised instead of refusing"

@@ -191,6 +191,32 @@ def open_memory(args, log, *, scenario_name: str):
     return store, note
 
 
+def open_deeds(args, store, log, state):
+    """PHASE3-IMPL §1.3's fifth shelf, or `None`. Opened with the memory, never without.
+
+    It lives in the same `memory/<persona>/` directory and is therefore subject to the
+    same three arms: `--memory none` gets no deeds log, because a day that keeps nothing
+    keeps this nothing too. `--memory fresh` gets a new one for free — the whole persona
+    directory has already been moved aside by then.
+
+    The segment matters. A restart appends to the same file under a new `seg`, which is
+    what makes `restart_line()` able to say "today, across every process that lived it"
+    (§1.3), and it is read off `resume.json` exactly as the controller's own `seg` is.
+    """
+    if store is None:
+        return None
+    from anima_agent.memory.deeds import DeedsLog, set_active as set_active_deeds
+
+    log_ = DeedsLog(store.root, run_id=log.run_id,
+                    seg=0 if state is None else int(state.seg) + 1)
+    # §1.3's retention, applied on the way IN rather than on the way out: a day that is
+    # killed never reaches its own cleanup, and this file's whole purpose is to be
+    # correct across exactly that.
+    log_.prune()
+    set_active_deeds(log_)
+    return log_
+
+
 def open_reflector(args, store, log):
     """§2's `Reflector`, or `None`.
 
@@ -595,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
     tools, mind_prompt, tools_note = condition_tools(args, store)
     if mind_prompt is not None:
         scenario = dataclasses.replace(scenario, system_prompt_template=mind_prompt)
+    deeds = open_deeds(args, store, log, state)
     reflector = open_reflector(args, store, log)
     if store is not None:
         # §12 R11: the condition is ASSERTED before the model runs, the way `baseline`
@@ -642,14 +669,16 @@ def main(argv: list[str] | None = None) -> int:
                       confirm=None if b1 is None else b1.confirm,
                       resume=state, snapshot_ticks=args.snapshot_ticks,
                       seg=0 if state is None else int(state.seg) + 1,
-                      memory=store, reflect=reflector,
+                      memory=store, deeds=deeds, reflect=reflector,
                       precheck=make_precheck(state, store, b1, Path(log.run_dir),
                                              expect_bridge=b1 is not None),
                       extra_meta=_restart_meta(args, state, b1))
     wall = time.time() - t0
     if store is not None:
+        from anima_agent.memory.deeds import set_active as set_active_deeds
         from anima_agent.memory.store import set_active
         set_active(None)
+        set_active_deeds(None)
 
     verdict, result, day = run.verdict, run.result, run.day
     usage = result.usage or {}

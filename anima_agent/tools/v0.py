@@ -49,6 +49,7 @@ from ..body.activities import (
 )
 from ..body.loop import FUTURE_GRACE_S
 from ..body.protocols import Outcome
+from ..memory import deeds as deeds_mod
 from ..obs import report as report_mod
 from .spec import SERIAL_SCHEMA, ToolCtx, ToolResult, ToolSpec, parse_serial
 
@@ -67,10 +68,50 @@ JOURNAL_IN_RESULT = 6
 #: The mock and the shard both answer a `say` within two ticks or not at all (§7).
 SAY_SETTLE_TICKS = 2
 
+#: --- §1.2 (R-B): the third place a `[you wrote]` block can ride --------------------
+#:
+#: `cognition/reflect.py:97`'s `BAD_OUTCOMES` plus `refused` and `no_change`. §1.2's
+#: first condition, and its argument in one line: something not working is the only
+#: moment "I wrote this down before" is worth reading. `done`/`killed`/`arrived` are
+#: the model getting what it asked for, and a lesson under those is a lesson it has no
+#: reason to open.
+MEMORY_IN_REPORT_KINDS = frozenset({
+    "blocked", "timeout", "no_offer", "bounced", "refused", "no_change",
+})
+
+#: §1.2's third condition. B1's days had 5–15 bad outcomes; 8 is the middle of that and
+#: it is what bounds the day's spend at <= 8 x 200 characters.
+MEMORY_IN_REPORT_MAX = 8
+
+#: §1.2: `k=2`, the same as a wake. The 200-character cap is `memory.REPORT_MAX_CHARS`.
+MEMORY_IN_REPORT_K = 2
+
+#: What the last tool call ended as, for `make_report_fn` to read. **Thread-local, and
+#: that is the mechanism rather than an optimisation**: `ToolRunner._run_locked` calls
+#: `spec.run` and then `report_fn` on ONE thread, while the day controller renders the
+#: wake report on its own (`controller/day.py:639`, and §6/C25 is the note about the
+#: two threads). So a value set by a tool is visible to the report that rides on that
+#: tool's result and to nothing else — a wake's report cannot pick it up by accident,
+#: and neither can the next tool call, because the read CLEARS it.
+_LAST_OUTCOME = threading.local()
+
 
 # --- assembly -------------------------------------------------------------------------
 
-def make_report_fn(loop: Any, *, watchers: Any = None, day_fn: Any = None):
+def _note_outcome(kind: str | None, text: str) -> None:
+    """Called by `_recording` for every tool. Overwrites; never accumulates."""
+    _LAST_OUTCOME.value = (kind, text)
+
+
+def _take_outcome() -> tuple[str | None, str] | None:
+    """Read and clear. Clearing is what keeps a report seeing only its OWN call."""
+    value = getattr(_LAST_OUTCOME, "value", None)
+    _LAST_OUTCOME.value = None
+    return value
+
+
+def make_report_fn(loop: Any, *, watchers: Any = None, day_fn: Any = None,
+                   memory: Any = None, memory_in_report: bool = False):
     """The `report_fn` a `ToolRunner` is built with: render, then mark the journal read.
 
     Two jobs in one place because they are the same job. The report's
@@ -93,8 +134,26 @@ def make_report_fn(loop: Any, *, watchers: Any = None, day_fn: Any = None):
     `watchers` (a `WatcherBoard`) and `day_fn` (`() -> DayStatus`) are the day's two
     extra sections. `day_fn` is a callable rather than a value because a `DayStatus` is
     a tick and a score, and both have moved by the time the next report renders.
+
+    **`memory_in_report` is §1.2's R-B, and it is off by default.** It is an experiment
+    change, its pre-registration is a commit of its own (§11's P3-F), and a switch that
+    defaulted on would mean the change was running before the prediction was written —
+    which is the one discipline B4's own amendment kept and the reason it counts.
+    Turned on, this appends a `[you wrote]` block AFTER the rendered report, under the
+    three mechanical conditions §1.2 fixes:
+
+      1. the call that produced this report ended in `MEMORY_IN_REPORT_KINDS`;
+      2. the top-k drawn from that result's own text is not the set carried last time
+         (`MemoryStore.report_block` owns this one, sharing the wake's cursor);
+      3. at most `MEMORY_IN_REPORT_MAX` blocks in a day.
+
+    **The report itself is not touched.** `SituationReport.render` returns first and
+    the block is concatenated after a blank line, so §5.2's decision — every line of a
+    report is an observation — survives literally: `test_report_v2.py`'s assertion that
+    `[you wrote]` never appears in a *rendered report* still holds, because it never
+    does. What changes is what the tool RESULT carries, one level up.
     """
-    state: dict[str, Any] = {"prev": None}
+    state: dict[str, Any] = {"prev": None, "carried": 0}
     sensed = getattr(loop, "sensed", None)
     lock = threading.Lock()
 
@@ -111,9 +170,35 @@ def make_report_fn(loop: Any, *, watchers: Any = None, day_fn: Any = None):
             state["prev"] = snapshot
             if sensed is not None:
                 sensed.advance_cursor()
-            return text
+            block = _carried_block(memory, memory_in_report, state)
+            return f"{text}\n\n{block}" if block else text
 
     return report_fn
+
+
+def _carried_block(memory: Any, enabled: bool, state: dict[str, Any]) -> str:
+    """§1.2's conditions 1 and 3, and nothing else. Never raises.
+
+    The outcome slot is read — and therefore cleared — whatever the switch says, so a
+    day with R-B off does not leave the last tool's kind lying around for the next
+    render to find. That keeps the two arms differing in what is APPENDED and not in
+    what state they accumulate, which is what makes the pair comparable at all.
+    """
+    taken = _take_outcome()
+    if not enabled or memory is None or taken is None:
+        return ""
+    kind, said = taken
+    if kind not in MEMORY_IN_REPORT_KINDS:
+        return ""
+    if state["carried"] >= MEMORY_IN_REPORT_MAX:
+        return ""
+    try:
+        block = memory.report_block(said, k=MEMORY_IN_REPORT_K)
+    except Exception:  # noqa: BLE001 - a memory read never fails a tool call (§7)
+        return ""
+    if block:
+        state["carried"] += 1
+    return block
 
 
 # --- shared plumbing ---------------------------------------------------------------------
@@ -284,16 +369,24 @@ def _recording(name: str, fn):
 
     def run(ctx: ToolCtx, args: dict) -> ToolResult:
         result = fn(ctx, args)
+        kind = result.outcome.kind if result.outcome is not None else None
+        head = (result.text or "").split("\n", 1)[0]
+        # The report renders `tool(args) → kind: text` itself (§6), and §7's result
+        # lines already lead with their kind. Strip it here so the history reads
+        # `walk_to(118,104) → blocked: stopped at ...` and not `blocked: blocked:`.
+        if kind:
+            head = head.removeprefix(f"{kind}: ")
+        # §1.2 (R-B). Here rather than in `ToolRunner` because this wrapper is already
+        # the one place every tool passes through on its way back, and `runner.py`
+        # belongs to the PoC's contract — the report has ridden on `report_fn(snapshot)`
+        # since §9.1 and growing a second argument would change that signature for the
+        # wake path too, which renders no result at all. The kind prefix is off by here
+        # on purpose: the query is what went wrong, and the six kinds are the same six
+        # words on every one of these, so they would be noise in every search.
+        _note_outcome(kind, head)
         record = getattr(ctx.loop, "record_action", None)
         if callable(record):
             sensed = getattr(ctx.loop, "sensed", None)
-            kind = result.outcome.kind if result.outcome is not None else None
-            head = (result.text or "").split("\n", 1)[0]
-            # The report renders `tool(args) → kind: text` itself (§6), and §7's result
-            # lines already lead with their kind. Strip it here so the history reads
-            # `walk_to(118,104) → blocked: stopped at ...` and not `blocked: blocked:`.
-            if kind:
-                head = head.removeprefix(f"{kind}: ")
             shown = {k: v for k, v in (args or {}).items() if v is not None}
             record(name, shown, kind, head, getattr(sensed, "turn", 0))
         return result
@@ -337,10 +430,17 @@ LOOK = ToolSpec(
 
 def _walk_to(ctx: ToolCtx, args: dict) -> ToolResult:
     reach = _opt(args, "reach")
+    x, y = int(args["x"]), int(args["y"])
     activity = WalkToActivity(
-        int(args["x"]), int(args["y"]),
-        reach=act.ROUTE_GOAL_SLOP if reach is None else int(reach))
-    return _run(ctx, _budget(ctx, activity, WALK_TO_BUDGET_S))
+        x, y, reach=act.ROUTE_GOAL_SLOP if reach is None else int(reach))
+    result = _run(ctx, _budget(ctx, activity, WALK_TO_BUDGET_S))
+    # §1.3's `blocked_tile`, keyed on the DESTINATION and not on where the route gave
+    # up: "I have tried to get to this tile and could not" is the fact that stops the
+    # second attempt, and the tile the wall happened to be at is a fact about the route.
+    if result.outcome is not None and result.outcome.kind == "blocked":
+        deeds_mod.note("blocked_tile", where=(x, y),
+                       detail=(result.text or "").split("\n", 1)[0][:200])
+    return result
 
 
 WALK_TO = ToolSpec(
@@ -508,8 +608,21 @@ def _drop_into(ctx: ToolCtx, args: dict) -> ToolResult:
     serial, refusal = _serial(ctx, args, "serial")
     if refusal is not None:
         return refusal
+    held = getattr(ctx.snapshot(), "held", None)
     activity = DropIntoActivity(container, serial)
-    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+    result = _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+    # §1.3's `banked`. Only the bank box: a drop into your own pack is not a deed, and
+    # the box is the one container the verdict is taken over (`judge.py:132-155`). The
+    # serial is what LANDED, read off the cursor from BEFORE the drop, because after it
+    # the cursor is empty and `serial` may have been null.
+    if result.outcome is not None and result.outcome.kind == "done":
+        box = getattr(getattr(ctx.snapshot(), "bank", None), "box_serial", None)
+        if box is not None and container == box:
+            landed = serial if serial is not None else getattr(held, "serial", None)
+            deeds_mod.note("banked", serial=landed,
+                           graphic=getattr(held, "graphic", None),
+                           detail=(result.text or "").split("\n", 1)[0][:200])
+    return result
 
 
 DROP_INTO = ToolSpec(

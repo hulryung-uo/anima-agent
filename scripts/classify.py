@@ -43,6 +43,16 @@ something rather than about what happened:
         (`AUDIT-2026-07-29.md:119-121`); §2.5 makes the machine say it on the day. It
         does not break B6's pair — it marks it for a re-run
 
+PHASE3-IMPL §1.2 adds one, and it is the R-B repair's own plumbing check:
+
+    (o) memory was on and reached fewer than three messages all day -> plumbing, not a
+        model result. B6 measured `memory_reached_messages == 2` against 53–64 tool
+        calls and could not tell "memory did not help" from "memory was not there";
+        §1.2's first failure branch says a day under the floor is re-run rather than
+        read. Three is the floor and not R-B's pass line (which is 8): a day that
+        carried an opening and one wake is Phase 2's own behaviour, and this fires when
+        even that did not happen
+
     python scripts/classify.py runs/mock_bank-20260825-141203
     python scripts/classify.py runs/*/ --json
 """
@@ -80,7 +90,15 @@ CATEGORIES = {
     "k": "transport/fixture — §8.4's two verdicts disagree",
     "l": "transport — the bridge restarted during the day",
     "m": "memory — reflection fell back to the heuristic, so a template wrote the day's lessons",
+    "o": "plumbing — memory was on and barely reached the prompt; re-run rather than read",
 }
+
+#: (o)'s floor, PHASE3-IMPL §1.2. NOT the R-B pass condition (`>= 8`) — a check that
+#: fired on every day short of the experiment's target would be the classifier taking a
+#: side on the experiment. Three is "an opening and a wake happened at all", which is
+#: what B6 already measured, so (o) fires only when the plumbing was worse than the
+#: thing R-B is trying to improve on.
+MEMORY_REACHED_MIN = 3
 
 #: (g)/(h): the reflexes whose job is to keep the character alive. `recover_death` and
 #: `reconnect` are excluded on purpose — one of them fires *because* of a death and the
@@ -374,6 +392,22 @@ def classify_day(meta: dict, judge2: dict | None = None) -> list[Finding]:
             f"{reflect['fallbacks']} of {fired} reflection(s) fell back to the "
             f"heuristic — the lessons written today carry author reflect-fallback, "
             f"not the model's. §8.5: record it, keep the pair, re-run the day"))
+
+    # (o): §1.2's first failure branch, mechanically. `enabled` is read first for (m)'s
+    # reason and the same one: `--memory none` is an arm, and a day that was never
+    # given a memory cannot have failed to carry one. `reached_messages` is absent on
+    # every run written before §1.2 — those are not failures either, so a missing key
+    # is silence rather than a zero.
+    memory = meta.get("memory") or {}
+    reached = memory.get("reached_messages")
+    if memory.get("enabled") and reached is not None:
+        if int(reached) < MEMORY_REACHED_MIN:
+            findings.append(Finding(
+                "o", None, None,
+                f"memory reached {reached} message(s) all day "
+                f"({memory.get('carried_in_report', 0)} of them behind a report) — "
+                f"under §1.2's floor of {MEMORY_REACHED_MIN}. This is plumbing: "
+                f"re-run the day rather than read it as a result about memory"))
     return findings
 
 

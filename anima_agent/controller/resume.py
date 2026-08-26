@@ -529,12 +529,23 @@ def restore_counters(controller: Any, state: ResumeState) -> None:
                           for d in (state.deaths or [])]
 
 
-def restart_message(state: ResumeState) -> str:
+def restart_message(state: ResumeState, *, deeds: Any = None) -> str:
     """The `[restart]` block §3.2 puts in the files arm's first message.
 
     Four sentences and no advice. It says what died, how far into the day it is, what
     was interrupted, and — C8 — what was on the cursor, because the one thing we
     refuse to do is let an item the model was holding disappear without saying so.
+
+    **`deeds` adds a fifth, and it is §1.3's whole point.** b4-live-2's one real model
+    failure was re-looting corpses it had already emptied, and it could not have known:
+    that fact lived in the dead process's `SensedBody` and nothing in `memory/` carried
+    it. A `memory.deeds.DeedsLog` passed in here answers it from a file. Duck-typed and
+    swallowing for `day.py`'s reason — a restart that failed on a deeds read would be a
+    day lost to bookkeeping — and `None` leaves this function byte for byte what it was.
+
+    What the line SAYS is the deeds log's decision, not this module's: which kinds, how
+    many serials, and the wording all live in `DeedsLog.restart_line`, the same way
+    §5.2's character budgets live in `MemoryStore` and not in the controller.
     """
     lines = ["[restart] the process running your body was killed and started again."]
     lines.append(f"You are {state.ticks_done} ticks into a {state.day_ticks}-tick day; "
@@ -548,9 +559,25 @@ def restart_message(state: ResumeState) -> str:
     if held:
         lines.append(f"You were holding 0x{_int(held.get('serial')):08X} on the cursor "
                      f"when it happened; look for it in your pack or at your feet.")
+    said = _deeds_line(deeds)
+    if said:
+        lines.append(f"Since this day started, {said}.")
     if state.goal_current:
         lines.append(f"[your goal] {state.goal_current}")
     return "\n".join(lines)
+
+
+def _deeds_line(deeds: Any) -> str:
+    """`DeedsLog.restart_line()`, or `""`. Never raises (see `restart_message`)."""
+    if deeds is None:
+        return ""
+    fn = getattr(deeds, "restart_line", None)
+    if not callable(fn):
+        return ""
+    try:
+        return str(fn() or "")
+    except Exception:  # noqa: BLE001 - a restart is not lost to a bookkeeping read
+        return ""
 
 
 # --- §8.2: what the restart is allowed to assume ---------------------------------------

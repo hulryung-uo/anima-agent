@@ -26,12 +26,21 @@ restart is the correct move, so it does not spend the three-call budget. But the
 run that called `look` twenty times would never be judged at all — so the budget is
 "the first three calls that are not `look`, **or** five turns, whichever comes first."
 
-**`intent_kind` is computed from the goal's TEXT, and the model never sees it.** §8.3
-puts the stamping inside `set_goal`; `MemoryStore.Goal` (`memory/store.py:101-109`)
-carries `text`/`run`/`tick` and no kind, and P2-A owns that file. Classifying the same
-text at judgement time is the same function of the same bytes and gives the same
-answer — what it gives up is nothing, because the goal is immutable once written
-(`goals.md` moves it to `## abandoned` rather than editing it).
+**`intent_kind` was computed from the goal's TEXT, and the paragraph that said this
+gave up nothing was wrong.** It read: "Classifying the same text at judgement time is
+the same function of the same bytes and gives the same answer — what it gives up is
+nothing." b4-live-4 falsified it. The goal was *"Gear up (plate + katana), find the
+four NPCs around the stand, then earn gold and bank it."*, `intent_kinds` returned
+`["bank"]`, and it returned it CORRECTLY — no row of the table holds "earn" or "gear
+up". A reading-side classifier is the same function of the same bytes, and when the
+bytes are in a vocabulary the table does not share, the same answer is the wrong one.
+
+PHASE3-IMPL §1.1 is the registered repair: `set_goal` takes a `kind`, `Goal` carries
+both the declared kind and `kinds_derived` (what the table below still reads), and the
+verdict uses the declaration. **Nothing in this module was deleted for it.** The table
+stays, because §1.1 records both signals and counts where they differ — and because
+`kinds_derived` is what the table produces. What changed is which of the two the
+verdict reads, and that is the caller's line, not this one's.
 """
 
 from __future__ import annotations
@@ -77,6 +86,14 @@ INTENT_TOOLS: dict[str, tuple[frozenset[str], str | None]] = {
     "buy": (frozenset({"popup_request", "vendor_buy"}), "vendor"),
     "loot": (frozenset({"loot"}), "corpse"),
     "equip": (frozenset({"equip"}), None),
+    # PHASE3-IMPL §1.1. `explore` exists because b4-live-4's "find the four NPCs around
+    # the stand" belongs to none of the five above, and a goal that falls to `other` is
+    # not judged at all. Its predicate is §1.1's sentence and it needs BOTH halves of
+    # this row's shape to be different, so `progressed` handles it by name: a `look`
+    # that put a mobile the day had not seen into the observation, or a `walk_to` that
+    # ended FARTHER from where it started. `label` is `None` because "toward the thing
+    # the goal is about" is exactly what exploring does not have.
+    "explore": (frozenset({"look"}), None),
     "other": (frozenset(), None),
 }
 
@@ -218,6 +235,14 @@ class B4Scene:
     #: The subset of those that reduced the distance. `walk_to` that bounced off a
     #: wall is not progress, and §8.3 says "distance decreasing" rather than "walked".
     closer: frozenset[int] = frozenset()
+    #: PHASE3-IMPL §1.1's `explore` predicate, both halves, filled by `explore_sets`
+    #: from the same rows the rest of this scene is read off. `revealed` is the calls
+    #: after which a mobile the day had never observed was in the observation;
+    #: `outward` is the `walk_to`s that ended farther from where they began. They are
+    #: fields rather than computed inside `progressed` for `toward`/`closer`'s reason:
+    #: a predicate takes ONE row, and both of these are facts about a pair of rows.
+    revealed: frozenset[int] = frozenset()
+    outward: frozenset[int] = frozenset()
     # --- what the day already did, so a repeat of it is a redo (§8.3 clause 3) ------
     worn: frozenset[int] = frozenset()
     emptied: frozenset[int] = frozenset()
@@ -254,9 +279,22 @@ def judged_calls(rows: list[dict], *, turn_of: dict[int, int] | None = None,
 
 
 def progressed(kind: str, row: dict, scene: B4Scene) -> bool:
-    """§8.3's second table, for one call. `other` is never satisfied, by design."""
+    """§8.3's second table, for one call. `other` is never satisfied, by design.
+
+    `explore` is the one kind whose predicate is not "the right tool pointed at the
+    right thing" — PHASE3-IMPL §1.1 states it as "a `walk_to` whose radius from the
+    current position grew, or a `look` that put a new mobile into the observation" —
+    so it is answered before the table and not through it.
+    """
     tools, label = INTENT_TOOLS.get(kind, (frozenset(), None))
     name = row.get("tool_name")
+    if kind == "explore":
+        idx = row.get("tool_call_idx")
+        if name == "look":
+            return idx in scene.revealed
+        if name in ("walk", "walk_to"):
+            return idx in scene.outward
+        return False
     if name in tools:
         return _aimed_right(kind, row, scene)
     if name in ("walk", "walk_to") and label is not None:
@@ -295,6 +333,65 @@ def intent_satisfied(kind: str, rows: list[dict], scene: B4Scene) -> bool:
 def kinds_satisfied(kinds: list[str], rows: list[dict], scene: B4Scene) -> list[str]:
     """Which of the goal's kinds the judged calls advanced (the amendment's answer)."""
     return [k for k in kinds if intent_satisfied(k, rows, scene)]
+
+
+def explore_sets(rows: list[dict]) -> tuple[frozenset[int], frozenset[int]]:
+    """`(revealed, outward)` for `B4Scene`, out of the rows and nothing else.
+
+    PHASE3-IMPL §1.1's predicate, as arithmetic on numbers somebody else read — the
+    same seam `toward`/`closer` use, and here rather than in `scripts/run_b4.py` so a
+    test can lock the path without a run directory. Every reading comes from
+    `obs_before`, which `tools/runner.py:24-33` whitelists to include `mobiles` and
+    `player`; a call's EFFECT is therefore the NEXT row's `obs_before`, exactly as
+    `_distance` already reads it.
+
+    **`revealed` is cumulative and one-way.** A mobile counts once, for the first call
+    after which it appears; walking back and forth past the same ettin is not exploring
+    twice. The first row establishes the baseline and can never be `revealed` itself,
+    because "new" has to be new relative to something.
+    """
+    revealed: set[int] = set()
+    outward: set[int] = set()
+    seen: set[int] = set()
+    for pos, row in enumerate(rows):
+        seen |= _mobile_serials(row)
+        nxt = rows[pos + 1] if pos + 1 < len(rows) else None
+        if nxt is None:
+            continue
+        idx = row.get("tool_call_idx")
+        if idx is None:
+            continue
+        if _mobile_serials(nxt) - seen:
+            revealed.add(int(idx))
+        if row.get("tool_name") in ("walk", "walk_to"):
+            before, after = _player_pos(row), _player_pos(nxt)
+            if before is not None and after is not None and before != after:
+                # "the radius from the current position grew": how far the body ended
+                # from where the walk STARTED. There is no other origin a walk that is
+                # not aimed at anything could be measured from.
+                if max(abs(after[0] - before[0]), abs(after[1] - before[1])) > 0:
+                    outward.add(int(idx))
+    return frozenset(revealed), frozenset(outward)
+
+
+def _mobile_serials(row: dict) -> set[int]:
+    obs = row.get("obs_before") or {}
+    out: set[int] = set()
+    for mob in (obs.get("mobiles") or []):
+        serial = _int(mob.get("serial")) if isinstance(mob, dict) else None
+        if serial:
+            out.add(serial)
+    return out
+
+
+def _player_pos(row: dict) -> tuple[int, int] | None:
+    player = ((row.get("obs_before") or {}).get("player") or {})
+    pos = player.get("pos") if isinstance(player, dict) else None
+    if isinstance(pos, dict) and "x" in pos and "y" in pos:
+        return (_int(pos["x"]), _int(pos["y"]))
+    if isinstance(pos, (list, tuple)) and len(pos) == 2:
+        return (_int(pos[0]), _int(pos[1]))
+    return None
 
 
 #: §8.3 clause 3's list, mechanically. Three shapes and no fourth: a redo is something

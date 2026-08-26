@@ -37,6 +37,7 @@ from typing import Any
 
 from ..anima2.constants import HOSTILE_NOTORIETY
 from ..body import activities as act
+from ..memory import deeds as deeds_mod
 from ..body.activities import (
     AttackActivity,
     EquipActivity,
@@ -124,6 +125,22 @@ def _graphic(args: dict, key: str) -> tuple[int | None, ToolResult | None]:
                                 outcome=act.Outcome("schema_rejected", text))
 
 
+def _corpse_contents(ctx: ToolCtx, corpse: int) -> int:
+    """How many items the corpse holds NOW, read off the observation, not off the text.
+
+    §1.3's `emptied` is "`loot` came back `no_change`, or it took the last thing", and
+    the second half is a fact about the world after the call rather than a phrase in
+    the result. `LootActivity` puts `taken` in `Outcome.data` and not `left`
+    (`body/activities.py:1706-1712`), and `activities.py` is not this task's file — so
+    the count is taken here, from the snapshot the tool already has.
+    """
+    obs = getattr(ctx.snapshot(), "obs", None)
+    if obs is None:
+        return -1
+    return sum(1 for item in (getattr(obs, "items", ()) or ())
+               if getattr(item, "container", None) == corpse)
+
+
 # --- fighting -------------------------------------------------------------------------
 
 def _war_mode(ctx: ToolCtx, args: dict) -> ToolResult:
@@ -185,7 +202,15 @@ def _loot(ctx: ToolCtx, args: dict) -> ToolResult:
         return refusal
     what = _opt(args, "what") or "valuables"
     activity = LootActivity(corpse, what)
-    return _run(ctx, _budget(ctx, activity, act.LOOT_DEADLINE_S))
+    result = _run(ctx, _budget(ctx, activity, act.LOOT_DEADLINE_S))
+    # §1.3's `emptied`, both halves of the row: `no_change` (it opened and there was
+    # nothing in it worth taking) or a `done` that left the corpse holding nothing.
+    kind = result.outcome.kind if result.outcome is not None else None
+    if kind == "no_change" or (kind == "done" and _corpse_contents(ctx, corpse) == 0):
+        deeds_mod.note("emptied", serial=corpse,
+                       where=_item_pos(ctx, corpse),
+                       detail=(result.text or "").split("\n", 1)[0][:200])
+    return result
 
 
 LOOT = ToolSpec(
@@ -215,7 +240,14 @@ def _equip(ctx: ToolCtx, args: dict) -> ToolResult:
         return refusal
     layer = _opt(args, "layer")
     activity = EquipActivity(serial, None if layer is None else int(layer))
-    return _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+    result = _run(ctx, _budget(ctx, activity, DEFAULT_BUDGET_S))
+    # §1.3's `worn`. `b4.py:314-315`'s `equip_worn` redo is exactly this set, and the
+    # seven identical `equip` calls that open all fourteen recorded days (§0.2) are
+    # what it is for.
+    if result.outcome is not None and result.outcome.kind == "done":
+        deeds_mod.note("worn", serial=serial,
+                       detail=(result.text or "").split("\n", 1)[0][:200])
+    return result
 
 
 EQUIP = ToolSpec(
@@ -273,6 +305,31 @@ TARGET = ToolSpec(
 )
 
 
+def _item_pos(ctx: ToolCtx, serial: int) -> tuple[int, int] | None:
+    obs = getattr(ctx.snapshot(), "obs", None)
+    for item in (getattr(obs, "items", ()) or ()):
+        if getattr(item, "serial", None) == serial:
+            pos = getattr(item, "pos", None)
+            if pos is not None:
+                return (int(pos.x), int(pos.y))
+    return None
+
+
+def _note_no_offer(result: ToolResult, vendor: int | None, graphic: int | None) -> None:
+    """§1.3's `no_offer`, keyed on `(vendor, graphic)` — `b4.py:317-321`'s pair.
+
+    The pair and not the vendor alone: the redo B4 counts is "asking the same
+    shopkeeper for the same art it already refused", and an armourer that has no
+    bandages today still sells plate.
+    """
+    if result.outcome is None or result.outcome.kind != "no_offer":
+        return
+    if vendor is None or graphic is None:
+        return
+    deeds_mod.note("no_offer", serial=vendor, graphic=graphic,
+                   detail=(result.text or "").split("\n", 1)[0][:200])
+
+
 # --- shops ------------------------------------------------------------------------------
 
 def _vendor_buy(ctx: ToolCtx, args: dict) -> ToolResult:
@@ -285,7 +342,9 @@ def _vendor_buy(ctx: ToolCtx, args: dict) -> ToolResult:
     max_price = _opt(args, "max_price")
     activity = VendorBuyActivity(vendor, graphic, int(args["amount"]),
                                  None if max_price is None else int(max_price))
-    return _run(ctx, _budget(ctx, activity, act.VENDOR_DEADLINE_S))
+    result = _run(ctx, _budget(ctx, activity, act.VENDOR_DEADLINE_S))
+    _note_no_offer(result, vendor, graphic)
+    return result
 
 
 VENDOR_BUY = ToolSpec(
@@ -325,7 +384,9 @@ def _vendor_sell(ctx: ToolCtx, args: dict) -> ToolResult:
     amount = _opt(args, "amount")
     activity = VendorSellActivity(vendor, serial, graphic,
                                   None if amount is None else int(amount))
-    return _run(ctx, _budget(ctx, activity, act.VENDOR_DEADLINE_S))
+    result = _run(ctx, _budget(ctx, activity, act.VENDOR_DEADLINE_S))
+    _note_no_offer(result, vendor, graphic)
+    return result
 
 
 VENDOR_SELL = ToolSpec(

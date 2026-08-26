@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..memory import KINDS, MemoryStore, active
+from ..memory import GOAL_KINDS, KINDS, MemoryStore, active
 from ..memory import limits as mem_limits
 from ..memory.index import EXCERPT_MAX
 from .spec import ToolCtx, ToolResult, ToolSpec
@@ -44,6 +44,7 @@ from .v1 import TOOLS_V1, TOOL_GROUPS
 
 __all__ = [
     "GOAL_DONE",
+    "GOAL_KINDS",
     "MEMORY_TOOLS",
     "RECALL",
     "REMEMBER",
@@ -165,7 +166,7 @@ def _set_goal(ctx: ToolCtx, args: dict) -> ToolResult:
     store = _store(ctx)
     if store is None:
         return _refused(NO_MEMORY)
-    result = store.set_goal(str(args["text"]))
+    result = store.set_goal(str(args["text"]), str(args["kind"]))
     return _done(result.text) if result.ok else _refused(result.text)
 
 
@@ -175,11 +176,21 @@ SET_GOAL = ToolSpec(
         "Say what you are in the middle of, in one sentence. It replaces whatever you "
         "said last (that one is filed as abandoned, not lost), and it is the one "
         "sentence that comes back to you if you are interrupted and have to start "
-        "again — your senses will not."
+        "again — your senses will not. "
+        "`kind` is which shelf this goal belongs on — it is how your body recognises "
+        "the same intention when it comes back to it."
     ),
     input_schema=_schema({
         "text": {"type": "string", "maxLength": mem_limits.GOAL_TEXT_MAX,
                  "description": "one sentence, at most 200 characters"},
+        # §1.1 (R-A). No `null`: b4-live-4 wrote a goal in a vocabulary the reading-side
+        # table did not share, and every repair on the reading side is the same function
+        # of the same bytes. The enum is the harness's six shelves plus `explore`; the
+        # description says what a shelf IS and not which one to pick or when to set a
+        # goal at all, which is §5.1's discipline and the reason this tool has never
+        # told the model to use it.
+        "kind": {"type": "string", "enum": list(GOAL_KINDS),
+                 "description": "the shelf this goal goes on"},
     }),
     run=_recording("set_goal", _set_goal),
     read_only=True,

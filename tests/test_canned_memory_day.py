@@ -133,7 +133,7 @@ def drive_d1(day: Day) -> None:
     the gap (which is what B4 will lean on, §1.4).
     """
     day.ticks["n"] = 120
-    assert day.call("set_goal", text="find the banker and open the box").ok
+    assert day.call("set_goal", text="find the banker and open the box", kind="bank").ok
     assert day.call("look").ok
 
     day.ticks["n"] = 412
@@ -153,7 +153,7 @@ def drive_d1(day: Day) -> None:
     assert head(place).startswith("remembered in places.md:")
 
     day.ticks["n"] = 1100
-    assert day.call("set_goal", text="bank the 1466 gold I am carrying").ok
+    assert day.call("set_goal", text="bank the 1466 gold I am carrying", kind="bank").ok
     day.store.append_journal("tick 1100: carrying 1466, walking south to the box")
 
 

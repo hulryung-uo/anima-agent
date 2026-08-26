@@ -221,6 +221,7 @@ class DayController:
         cost_cap_usd: float = COST_CAP_USD,
         grace_ticks: int = DAY_GRACE_TICKS,
         memory: Any = None,
+        deeds: Any = None,
         reflect: Any = None,
         resume: Any = None,
         resume_path: Any = None,
@@ -239,6 +240,15 @@ class DayController:
         #: dropped and the day is noted as having had none, because the alternative is
         #: a benchmark that dies on a directory permission.
         self.memory = memory
+        #: PHASE3-IMPL §1.3. A `memory.deeds.DeedsLog`, or `None`. The controller uses
+        #: it in exactly ONE place — it hands it to `resume.restart_message`, which
+        #: hands it to the log's own `restart_line()`. Nothing here knows what a deed
+        #: is, what kinds there are or how long the line may be; that is the same line
+        #: `self.memory` is on and for the same reason (§5.2's budgets live in the
+        #: store). The tools write to it through `memory.deeds.set_active`, not through
+        #: here, because a tool that had to reach the controller to file a deed would
+        #: be a tool that cannot file one from inside a skill (§2.5).
+        self.deeds = deeds
         #: PHASE2-IMPL §2, and the wiring P2-D specified but left to F: a
         #: `cognition.reflect.Reflector`, or `None` for a day that does not think about
         #: itself. Three call sites and no more — `note_wake` offers it every wake,
@@ -656,7 +666,7 @@ class DayController:
         # true about the world — and because a reader of the transcript should see
         # "here is the day" end before "here is what just happened to you" begins.
         restart = ("" if self.resumed is None
-                   else resume_mod.restart_message(self.resumed))
+                   else resume_mod.restart_message(self.resumed, deeds=self.deeds))
         parts = [p for p in (block, self.goal, restart, self.report()) if p]
         return "\n\n".join(parts)
 
@@ -1340,6 +1350,7 @@ def run(
     seg: int = 0,
     snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
     memory: Any = None,
+    deeds: Any = None,
     reflect: Any = None,
     precheck: Any = None,
 ) -> DayRun:
@@ -1468,7 +1479,7 @@ def run(
     controller = (controller_cls or DayController)(
         loop, goal=scenario.goal, judge=scenario.verdict, log=log,
         day_ticks=day_ticks, wall_s=scenario.wall_s,
-        idle_wake_ticks=idle_wake_ticks, memory=memory, reflect=reflect,
+        idle_wake_ticks=idle_wake_ticks, memory=memory, deeds=deeds, reflect=reflect,
         resume=resume, resume_path=log.path(resume_mod.RESUME_NAME),
         snapshot_ticks=snapshot_ticks, seg=seg)
 
@@ -1699,6 +1710,25 @@ def _close_reflection(controller, meta: dict, log: Any = None) -> None:
                 block = on_disk
             block["at_end"] = store.stat()
             block["errors"] = int(getattr(controller, "memory_errors", 0) or 0)
+            # PHASE3-IMPL §1.2's measurement table, by the names that section uses.
+            # `reached_messages` counts MESSAGES the day carried a `[you wrote]` block
+            # into — the opening, each wake that carried one, and (with R-B on) each
+            # tool result whose report a block rode behind. It is the number B6 read as
+            # 2 against 53–64 tool calls, and the number R-B's pass condition is `>= 8`
+            # over; `classify.py`'s check (o) reads exactly this path.
+            block["reached_messages"] = int(getattr(store, "reached_messages", 0) or 0)
+            block["carried_in_report"] = int(getattr(store, "carried_in_report", 0) or 0)
+            block["goal_kind_disagreements"] = int(
+                getattr(store, "goal_kind_disagreements", 0) or 0)
+            deeds = getattr(controller, "deeds", None)
+            if deeds is not None and hasattr(deeds, "stat"):
+                # PHASE3-IMPL §1.3. A surface call, like `store.stat()` above — what a
+                # deed IS stays inside `memory/deeds.py`, and this block is a reading a
+                # human takes next to `at_end` when a day looks like it repeated itself.
+                try:
+                    block["deeds"] = deeds.stat()
+                except Exception:  # noqa: BLE001
+                    pass
             meta["memory"] = block
         except Exception:  # noqa: BLE001
             pass

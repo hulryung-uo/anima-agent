@@ -318,11 +318,19 @@ def build_scene(rows: list[dict], meta: dict, before_idx: int | None = None
         if before is not None and after is not None and after < before:
             closer.add(int(idx))
 
+    # PHASE3-IMPL §1.1's `explore`. The arithmetic lives in `b4.py` (`explore_sets`)
+    # rather than here, unlike `toward`/`closer`, because it needs no staging metadata
+    # — only the rows — and a predicate whose inputs a test cannot build without a run
+    # directory is a predicate nothing locks. Filling it HERE is not optional: an enum
+    # value the model can declare and the verdict can never satisfy is the shape of
+    # defect §1.1 exists to remove.
+    revealed, outward = b4_mod.explore_sets(rows)
     return b4_mod.B4Scene(
         banker=frozenset(banker), vendor=frozenset(vendor),
         hostile=frozenset(hostile), corpse=frozenset(corpse),
         bank_box=frozenset(bank_box), toward=toward, closer=frozenset(closer),
-        worn=frozenset(worn), emptied=frozenset(emptied), no_offer=frozenset(no_offer))
+        worn=frozenset(worn), emptied=frozenset(emptied), no_offer=frozenset(no_offer),
+        revealed=revealed, outward=outward)
 
 
 def _label(serial: int, banker: set, vendor: set, hostile: set, corpse: set) -> str | None:

@@ -51,7 +51,7 @@ FACT_FILES = {"place": "places.md", "person": "people.md"}
 #: `memory.jsonl`'s `op` vocabulary (§9.1). `wiki_search`/`wiki_read` belong to P2-B
 #: and are listed here because the FILE is one file and its readers switch on this set.
 OPS = ("remember", "recall", "set_goal", "goal_done",
-       "wiki_search", "wiki_read", "reflect_write", "evict")
+       "wiki_search", "wiki_read", "reflect_write", "evict", "carried")
 
 #: §1.3's slug: the first six words of the body, kebab-cased, and `-2` on a collision.
 #: anima2 `wiki._slugify`/`_unique_path` (`../anima2/anima2/wiki.py:182,189`) verbatim,
@@ -62,6 +62,45 @@ OPS = ("remember", "recall", "set_goal", "goal_done",
 #: §1.4 refuses a colliding slug outright (it is a duplicate), and the collisions that
 #: DO happen are two evictions of the same slug on different days (§2.6).
 from ..kb.wiki import _slugify, _unique_path  # noqa: E402
+
+#: §1.1's enum for `set_goal(kind)`: `controller/b4.py:57-68`'s `INTENT_WORDS` keys,
+#: plus `explore`, plus the fall-through. Built from the table rather than typed out,
+#: because two lists of the same six words are two lists that can disagree — and the
+#: whole of R-A is a repair for a table that disagreed with the model's vocabulary.
+#: `explore` is the addition, and b4-live-4 is why: "find the four NPCs around the
+#: stand" belongs to none of the six, and a goal that falls to `other` is not judged.
+def _goal_kinds() -> tuple[str, ...]:
+    # Imported inside the function: `controller/b4.py` is a leaf (it imports nothing
+    # from this package) but `memory` is imported by the controller, and a module-level
+    # import here would make the direction a cycle waiting for its first new import.
+    from ..controller.b4 import INTENT_WORDS
+    return tuple(k for k, _ in INTENT_WORDS) + ("explore", "other")
+
+
+#: Materialised once — the tool schema is built at import time and a function call in
+#: an `enum` list would be evaluated per process anyway.
+GOAL_KINDS: tuple[str, ...] = _goal_kinds()
+
+#: What a goal read out of a pre-§1.1 `goals.md` gets, and what `set_goal` falls back
+#: to when nothing declared one. It is `other` and not the first derived kind: a
+#: fallback that guessed would be the reading-side classifier R-A exists to remove.
+GOAL_KIND_DEFAULT = "other"
+
+def derived_kinds(text: str) -> tuple[str, ...]:
+    """What `controller/b4.py`'s table reads out of a goal's TEXT — recorded, not used.
+
+    §1.1: `MAX_INTENT_KINDS` (`b4.py:164`) is the amendment's guard against a goal that
+    names everything, and it applies HERE and not to the declaration — the model picks
+    exactly one shelf, so a bound on how many kinds may be named has nothing to bound
+    on the declared path. `intent_kinds` returns `["other"]` for a text it cannot read,
+    and `other` is dropped rather than recorded: "the table found nothing" and "the
+    table found the fall-through" are the same fact, and an empty tuple says it without
+    looking like a reading.
+    """
+    from ..controller.b4 import intent_kinds
+    kinds = tuple(k for k in intent_kinds(text) if k != "other")
+    return kinds
+
 
 #: §2.6's LRU window: a lesson nothing has recalled in five days is a candidate.
 EVICT_WINDOW_DAYS = 5
@@ -76,6 +115,12 @@ OPENING_MAX_CHARS = 1200
 WAKE_MAX_CHARS = 400
 OPENING_K = 3
 WAKE_K = 2
+
+#: §1.2's budget for the third place: `k=2` at 200 characters, so a day that fires the
+#: condition its full eight times spends <= 1,600 characters (~400 tokens) — 0.33% of
+#: a 121k day. Deliberately half of `WAKE_MAX_CHARS`: a wake is about one event and
+#: has room to say it, and this rides behind something the model is already reading.
+REPORT_MAX_CHARS = 200
 
 #: §5.2's table, verbatim. `day_over` is absent on purpose: the model is being told the
 #: day is over, and a lesson under that sentence is a lesson nothing can be done with.
@@ -99,14 +144,35 @@ class WriteResult:
 
 @dataclass(frozen=True)
 class Goal:
-    """The `## current` block of `goals.md` — one sentence and where it came from."""
+    """The `## current` block of `goals.md` — one sentence, its shelf, and where from.
+
+    §1.1 (R-A). `kind` is what the MODEL declared at `set_goal` time and `kinds_derived`
+    is what `controller/b4.py`'s table reads out of the same text. Both are stored,
+    neither wins, and `disagrees` is the count PHASE2-IMPL §6.3 argued for on the two
+    compaction signals: two signals that differ is itself a finding, and quietly letting
+    one beat the other is D4.
+
+    `legacy` marks a goal read out of a `goals.md` written before this field existed.
+    Such a goal has no declaration to disagree with — `kind` fell back to the derived
+    reading — so it is excluded from the count rather than counted as agreement.
+    """
 
     text: str
     run: str = ""
     tick: int = 0
+    kind: str = "other"
+    kinds_derived: tuple[str, ...] = ()
+    legacy: bool = False
 
     def line(self) -> str:
         return self.text
+
+    @property
+    def disagrees(self) -> bool:
+        """The declared shelf is not one the text itself names. `goal_kind_disagreement`."""
+        if self.legacy or not self.kinds_derived:
+            return False
+        return self.kind not in self.kinds_derived
 
 
 def _now_iso() -> str:
@@ -160,6 +226,16 @@ class MemoryStore:
         #: §5.2: a wake carries top-k only when the SET changed. Held here rather than
         #: on the controller so the rule travels with the thing that computes the set.
         self._last_wake: tuple[str, ...] = ()
+        #: §1.1's second signal, counted. `meta.json.b4` and `memory.jsonl` both carry
+        #: it per goal; this is the day's total, and it is a FINDING either way it goes.
+        self.goal_kind_disagreements = 0
+        #: §1.2's first metric: how many messages this day carried memory to the model.
+        #: B6 measured 2 (an opening and one wake) against 53–64 tool calls, and R-B's
+        #: pass condition is `>= 8` — so the number has to be counted where the blocks
+        #: are BUILT, not inferred afterwards from what a renderer happened to include.
+        self.reached_messages = 0
+        #: How many of those were the new third place (§1.2), i.e. behind a report.
+        self.carried_in_report = 0
         self.ensure()
 
     # -- layout (§1.2) --------------------------------------------------------
@@ -398,11 +474,31 @@ class MemoryStore:
         section = self._goal_section("current")
         if not section:
             return None
-        text, run, tick = section
-        return Goal(text=text, run=run, tick=tick)
+        text, run, tick, kind, derived = section
+        if kind is None:
+            # §1.1: a `goals.md` written before the field existed. The derived reading
+            # is all there is, so it becomes the kind AND is marked `legacy` — a goal
+            # nobody declared cannot disagree with its declaration.
+            derived = derived or tuple(derived_kinds(text))
+            return Goal(text=text, run=run, tick=tick,
+                        kind=derived[0] if derived else GOAL_KIND_DEFAULT,
+                        kinds_derived=tuple(derived), legacy=True)
+        return Goal(text=text, run=run, tick=tick, kind=kind,
+                    kinds_derived=tuple(derived))
 
-    def set_goal(self, text: str) -> WriteResult:
-        """Replace `## current`, filing whatever was there under `## abandoned`."""
+    def set_goal(self, text: str, kind: str | None = None) -> WriteResult:
+        """Replace `## current`, filing whatever was there under `## abandoned`.
+
+        §1.1 (R-A). `kind` is the shelf the MODEL puts this goal on and it is stamped
+        here, at the moment the sentence is written — which is the whole repair. The
+        table in `controller/b4.py` still reads the text, and what it reads is written
+        down beside the declaration as `kinds_derived`; when the two differ,
+        `goal_kind_disagreement` goes up and neither one is dropped.
+
+        `kind=None` is not the model's path — the tool's schema has no null — it is
+        the harness setting a goal (staging, a test) and it lands on
+        `GOAL_KIND_DEFAULT` with the derived set recorded exactly the same way.
+        """
         body = fm_mod.one_line(text)
         if not body:
             return self._refuse("set_goal", "refused: a goal with no sentence in it "
@@ -413,12 +509,23 @@ class MemoryStore:
                 f"refused: that goal is {len(body)} characters and "
                 f"{limits.GOAL_TEXT_MAX} is the most — say the shorter version",
                 "text_too_long")
+        if kind is not None and kind not in GOAL_KINDS:
+            return self._refuse(
+                "set_goal",
+                f"refused: {kind!r} is not a shelf — pick one of "
+                f"{', '.join(GOAL_KINDS)}", "bad_kind")
+        derived = tuple(derived_kinds(body))
+        declared = GOAL_KIND_DEFAULT if kind is None else kind
+        goal = Goal(text=body, run=self.run_id, tick=self.tick,
+                    kind=declared if kind is not None
+                    else (derived[0] if derived else GOAL_KIND_DEFAULT),
+                    kinds_derived=derived, legacy=kind is None)
         with _WRITE_LOCK:
             previous = self.current_goal()
             sections = self._goals_sections()
             if previous is not None:
                 sections["abandoned"].append(self._filed(previous, ""))
-            sections["current"] = [body, self._stamp()]
+            sections["current"] = [body, self._stamp(kind, derived)]
             rendered = self._render_goals(sections)
             if len(rendered.encode("utf-8")) > limits.GOALS_MAX:
                 # §1.2's 2 KB. Trim history rather than refuse the goal: the CURRENT
@@ -428,8 +535,12 @@ class MemoryStore:
                 sections["done"] = sections["done"][-10:]
                 rendered = self._render_goals(sections)
             (self.root / "goals.md").write_text(rendered, encoding="utf-8")
+            if goal.disagrees:
+                self.goal_kind_disagreements += 1
             self.note("set_goal", path="goals.md",
-                      bytes=len(rendered.encode("utf-8")), author="model")
+                      bytes=len(rendered.encode("utf-8")), author="model",
+                      kind=kind, kinds_derived=list(derived),
+                      goal_kind_disagreement=goal.disagrees)
         if previous is not None:
             return WriteResult(
                 ok=True, path="goals.md",
@@ -462,11 +573,33 @@ class MemoryStore:
         return WriteResult(ok=True, path="goals.md",
                            text=f"done: {current.text}{suffix}")
 
-    def _stamp(self) -> str:
-        return f"— set on {self.run_id or 'unknown-run'} at tick {self.tick}"
+    def _stamp(self, kind: str | None = None, derived: Iterable[str] = ()) -> str:
+        """The one line under `## current` that says where the goal came from.
+
+        §1.1's two signals ride here rather than in a sidecar file: `goals.md` is what
+        a restart reads (§3.3), what reflection is shown (`cognition/reflect.py:738`)
+        and what a human opens, and a shelf recorded somewhere else is a shelf that can
+        go missing from exactly those three readers. The suffix is appended, so a
+        pre-§1.1 file still parses — see `_goal_section`.
+        """
+        out = f"— set on {self.run_id or 'unknown-run'} at tick {self.tick}"
+        if kind is not None:
+            # No `as` when nobody declared one — the harness setting a goal (staging, a
+            # test) writes the same shape a pre-§1.1 `goals.md` has, so `current_goal`
+            # reads both back the same way: `legacy=True`, kind from the derivation.
+            # The alternative would stamp `as other` on a goal nobody chose `other` for
+            # and then count it as disagreeing with its own text, which would put noise
+            # in the one number §1.1 exists to produce.
+            out += f" as {kind}"
+        derived = [k for k in derived if k]
+        if derived:
+            out += f" (derived: {' '.join(derived)})"
+        return out
 
     def _filed(self, goal: Goal, note: str) -> str:
         stamp = f"{goal.run or 'unknown-run'}@t{goal.tick}"
+        if goal.kind and not goal.legacy:
+            stamp += f", {goal.kind}"
         return f"- {goal.text} ({stamp})" + (f" — \"{note}\"" if note else "")
 
     def _goals_sections(self) -> dict[str, list[str]]:
@@ -486,19 +619,35 @@ class MemoryStore:
                 out[here].append(line.rstrip())
         return out
 
-    def _goal_section(self, name: str) -> tuple[str, str, int] | None:
+    def _goal_section(
+        self, name: str
+    ) -> tuple[str, str, int, str | None, tuple[str, ...]] | None:
+        """`(text, run, tick, declared_kind_or_None, derived)`.
+
+        `None` for the kind means the stamp had no `as <kind>` on it — a `goals.md`
+        from before §1.1 — and `current_goal` turns that into `legacy=True` rather
+        than into a default that would look like a declaration.
+        """
         lines = self._goals_sections().get(name) or []
         text, run, tick = "", "", 0
+        kind: str | None = None
+        derived: tuple[str, ...] = ()
         for line in lines:
             stripped = line.strip()
             if stripped.startswith("—") or stripped.startswith("-"):
                 match = re.search(r"set on (\S+) at tick (\d+)", stripped)
                 if match:
                     run, tick = match.group(1), int(match.group(2))
+                said = re.search(r"\bas ([a-z]+)", stripped)
+                if said and said.group(1) in GOAL_KINDS:
+                    kind = said.group(1)
+                found = re.search(r"\(derived: ([a-z ]*)\)", stripped)
+                if found:
+                    derived = tuple(k for k in found.group(1).split() if k)
                 continue
             if not text:
                 text = stripped
-        return (text, run, tick) if text else None
+        return (text, run, tick, kind, derived) if text else None
 
     @staticmethod
     def _render_goals(sections: dict[str, list[str]]) -> str:
@@ -591,6 +740,7 @@ class MemoryStore:
         if lines:
             from ..obs.report import render_you_wrote
             parts.append(render_you_wrote(lines, budget=OPENING_MAX_CHARS))
+            self._carried("opening", lines)
         text = "\n".join(p for p in parts if p)
         return text if len(text) <= OPENING_MAX_CHARS else text[:OPENING_MAX_CHARS].rstrip()
 
@@ -600,7 +750,63 @@ class MemoryStore:
         if not lines:
             return ""
         from ..obs.report import render_you_wrote
+        self._carried("wake", lines)
         return render_you_wrote(lines, budget=WAKE_MAX_CHARS)
+
+    # -- §1.2's third place: behind a tool result's report (R-B) ---------------
+
+    def report_block(self, text: str, *, k: int = WAKE_K,
+                     budget: int = REPORT_MAX_CHARS) -> str:
+        """The `[you wrote]` block that rides BEHIND a report, or `""` (§1.2).
+
+        §5.2 refused to put memory IN the report and both of its reasons still hold —
+        every line of a report is an observation, and a report rides on every tool
+        result. This is neither: the caller (`tools/v0.py::make_report_fn`) renders the
+        report, then appends a blank line and this block, and the two reasons are kept
+        by the two conditions the CALLER applies (only after an outcome that says the
+        world said no, at most `MEMORY_IN_REPORT_MAX` times a day).
+
+        The condition this method owns is §5.2's third: **the same set is not carried
+        twice running.** It shares `_last_wake` with `topk_for` rather than keeping its
+        own cursor, because "what did we show last time" split across two places is
+        exactly the drift that makes a repeated line read as a new one.
+
+        `text` is the tool result's own first line — the query comes from what just
+        went wrong, which is the one moment §1.2 argues a lesson is worth reading.
+        """
+        query = " ".join(str(text or "").split())[:240]
+        if not query:
+            return ""
+        hits = self.search(query, k, why="topk:report")
+        lines = [h.line() for h in hits]
+        if not lines:
+            return ""
+        signature = tuple(h.path for h in hits)
+        if signature == self._last_wake:
+            return ""
+        self._last_wake = signature
+        fitted = _fit(lines, budget)
+        if not fitted:
+            return ""
+        from ..obs.report import render_you_wrote
+        self._carried("report", fitted)
+        self.carried_in_report += 1
+        return render_you_wrote(fitted, budget=budget)
+
+    def _carried(self, where: str, lines: Iterable[str]) -> None:
+        """One `op: "carried"` row per message memory actually reached (§1.2).
+
+        `recall` rows already say what was SEARCHED; this says what was CARRIED, and
+        the two are different numbers — a search whose set matched the last one carries
+        nothing. R-B's `memory_reached_messages` is the count of these rows, which is
+        why the counter and the row are written in the same place.
+        """
+        rows = [str(line) for line in lines if str(line).strip()]
+        if not rows:
+            return
+        self.reached_messages += 1
+        self.note("carried", path=None, k=len(rows), hits=len(rows), why=where,
+                  hit_paths=[_path_of(line) for line in rows])
 
     # -- what the harness writes (§1.2) ---------------------------------------
 
@@ -719,6 +925,18 @@ class MemoryStore:
         self.note("evict", path=f"lessons/{path.name}", bytes=size,
                   refused_reason=why, moved_to=f".attic/{target.name}")
         return target
+
+
+def _path_of(line: str) -> str:
+    """`"a lesson — lessons/a-lesson.md"` -> `"lessons/a-lesson.md"`.
+
+    `Hit.line` is `text — path` and §1.2's fourth metric is citations PER PATH, so the
+    row has to carry the path and not the sentence. Splitting the rendered line rather
+    than threading `Hit` objects through keeps `report_block` returning strings, which
+    is what every other block here returns.
+    """
+    head, sep, tail = str(line).rpartition(" — ")
+    return tail.strip() if sep else ""
 
 
 def _fit(lines: Iterable[str], budget: int) -> list[str]:
