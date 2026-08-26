@@ -2059,3 +2059,168 @@ The one clause failure that is a model result remains b4-live-2's redo, and the 
 it produced — §12 R10's first named item, *"which corpses I have already emptied"* — is the
 most useful thing B4 produced. `resume`, whose transcript contains that `loot`, did not
 redo. n=1 each side.
+
+---
+
+# B6 — results, live ServUO, 2026-08-27
+
+Two pairs, not the three §8.5 registered. The reduction and its consequence for the
+conclusion were both settled before these ran (the pre-registration above, §1 and §3), and
+the sentence to publish for an inconclusive result was fixed in advance.
+
+## 1. The pairs
+
+| | D1 (`--memory fresh`) | D2 (`--memory <what D1 left>`) | Δ calls | Δ banked |
+|---|---|---|---|---|
+| **pair 1** | 59 calls · **2393** · 16 kills · 0 deaths | 64 calls · **2255** · 16 kills · 0 deaths | +5 (**+9.7%**, inside) | −138 (**−7.2%**, inside) |
+| **pair 2** | 51 calls · **1817** · 11 kills · 0 deaths | 53 calls · **1280** · 12 kills · 0 deaths | +2 (**+3.9%**, inside) | −537 (**−27.9%**, OUTSIDE) |
+
+All four days: `stop == "day_over"`, `deaths == 0`, `class == ["model"]`,
+`leftovers_at_start.clean == true`, `reflect.fallbacks == 0`. Both D1s opened with
+`lessons: 0` — R11's assertion, made before the model ran.
+
+**B6 fails. Neither pair satisfies §8.5's OR: D2 made MORE calls and banked LESS, in both
+pairs, on both axes.**
+
+## 2. The registered conclusion, applied
+
+The pre-registration fixed the reading in advance: differences within ±20% of B1's
+memory-free means are **not evidence**, and evidence at n=3 requires all pairs the same
+sign with at least one difference outside the band.
+
+Three of the four differences are inside the band. One — pair 2's banked, −27.9% — is
+outside it. The direction is consistent: **2 of 2 pairs, both axes, D2 worse.**
+
+So the form of the registered evidence rule is met and the sample size is not, and the
+registered sentence is the one that gets published:
+
+> **`underpowered` — a consistent direction that two pairs cannot separate from variance.**
+
+This document does **not** say "memory made the model worse." B1's five memory-free days
+spanned 46–62 calls and 1,561–2,309 gold; two pairs cannot resolve a −7% and a −28% against
+that. What it does say is that **nothing here is evidence that memory helped**, and that the
+direction of every one of the four measurements points the same way.
+
+## 3. What memory actually did, which the OR clause cannot see
+
+### 3.1 The model almost never went looking
+
+`recall` calls **by the model**, from `tool_calls.jsonl`:
+
+| | D1 | D2 |
+|---|---|---|
+| pair 1 | 1 | **0** |
+| pair 2 | 1 | 1 |
+
+This is §8.5's registered "most likely failure", and it happened:
+
+> *"The most likely failure is that D2 never calls `recall`. Then the wake's `[you wrote]`
+> block is memory's only path into the day, and two wakes a day is not enough."*
+
+Both D2s had 2 wakes. Memory reached the prompt in exactly **2 messages per day** — the
+opening block (3 hits) and one `corpse` wake (2 hits) — against 53 and 64 tool calls. The
+registered repair is **not** a prompt sentence telling the model to call `recall`; it is
+§5.2's re-examination of where top-k is carried, and that is an experiment change that gets
+its own registration.
+
+### 3.2 And yet memory changed what the model did — measurably, once
+
+Pair 2's D1 looted eleven corpses, all with `what="valuables"`, and three came back
+`no_change`. Its reflection wrote:
+
+> *"Not every ettin corpse has gold — several held only two non-valuable items, so
+> `loot(what="valuables")` returns `no_change` and I should check with `what="all"` before
+> writing the corpse off."*
+> `evidence: t628 loot(corpse=0x40020024, what=valuables) -> no_change: … call loot with what="all"`
+
+The next day:
+
+| | `loot` calls | `what="valuables"` | `what="all"` | `no_change` | gold looted |
+|---|---|---|---|---|---|
+| pair 2 **D1** | 11 | 11 | **0** | 3 | 4750 |
+| pair 2 **D2** | 15 | 7 | **8** | 4 | 4671 |
+| pair 1 D1 | 15 | 15 | 0 | 1 | 7144 |
+| pair 1 D2 | 14 | 14 | 0 | 2 | 5680 |
+
+**The only day in Phase 2 that ever used `what="all"` is the only day whose memory told it
+to.** Pair 1's D1 never hit the problem, never wrote the lesson, and neither of its days
+used the argument once. That is a cross-day behavioural trace, computed from tool calls
+rather than read out of a transcript, and it is the clearest evidence in this phase that
+**a lesson written on one day reached the next day's behaviour.**
+
+It also did not pay. D2 made four more `loot` calls, got one MORE `no_change`, took 79 less
+gold out of corpses, and banked 537 less. The lesson was adopted and was not profitable.
+
+**This is §12 R1 happening, and it is worth being exact about what it is.** The model wrote
+itself a *procedure* — "check with `what='all'` before writing the corpse off" — read it
+back the next morning, followed it, and paid for it. R1 predicted the shape and registered
+the response as measurement rather than prevention. This table is that measurement.
+
+### 3.3 Reflection worked, and anima2's audit item 8 is structurally closed
+
+| | fired | fallbacks | lessons written | reasons |
+|---|---|---|---|---|
+| p1 D1 | 3 | **0** | 8 | big_trade ×2, day_over |
+| p1 D2 | 2 | **0** | 6 | big_trade, day_over |
+| p2 D1 | 3 | **0** | 9 | big_trade ×2, day_over |
+| p2 D2 | 2 | **0** | 5 | big_trade, day_over |
+
+**Zero fallbacks in four days**, so check (m) never fired and every lesson on disk was
+written by the model. `memory_audit.py` after pair 2's D1:
+
+```
+anima@127.0.0.1-2594: 11 lesson(s) of 60, 13 KB of 256 KB
+  authors: model 2, reflect 9, reflect-fallback 0, harness 0
+```
+
+anima2 needed post-hoc forensics against a template to work out that its insights had been
+written by a heuristic (`AUDIT-2026-07-29.md:119-121`). Here it is a field in a file, and
+the answer is on the same day. §2.5's three layers hold.
+
+Every lesson carried real `evidence` — `dropped_no_evidence == 0` across all four days,
+which means the model never had to be refused for writing an ungrounded one.
+
+### 3.4 Cost
+
+L3 cost $0.16–0.20 a day, folded into the day's own ladder (`side_cost_usd`), about 5% of
+a day. The four B6 days cost $14.06 between them.
+
+## 4. Against §8.5's registered predictions
+
+| prediction | outcome |
+|---|---|
+| `tool_calls(D2) < tool_calls(D1)` in 2 of 3 pairs; "the grounds are weak" | **0 of 2.** D2 made more calls both times. The grounds were weak and the prediction was wrong |
+| `banked` does not improve | **correct**, and it fell |
+| the most likely failure is D2 never calling `recall` | **correct.** 0 and 1 model calls |
+| B6 passes on the OR's left side (call count) | **wrong** — nothing passed |
+
+## 5. `resume_finding.json` — §3.1's smoke, run once
+
+`ANIMA_SMOKE=1 pytest tests/test_sdk_resume.py`, kept at
+`runs/sdk-resume-20260827/resume_finding.json`:
+
+```json
+"a": {"said": "40617", "total_cost_usd": 0.003908},
+"b": {"said": "40617", "recalled_without_a_tool": true,
+      "resume_drops_turn_rejected": true, "total_cost_usd": 0.001358},
+"init_assertion_survived_resume": true,
+"total_cost_usd_accumulates_across_resume": false
+```
+
+Three things §3 assumed and had not measured: a forked session **answers from the
+transcript with no tool call**, so B4-resume is a real control; the init assertion survives
+a resume, so the control arm cannot silently come back `misconfigured`; and
+`total_cost_usd` does **not** carry across a resume, which is what makes `resume.json`
+seeding `spent_usd` correct rather than a double count.
+
+## 6. Harness defects B6 found
+
+| | what | why it mattered |
+|---|---|---|
+| **D21** | the closing `meta` write replaced the `memory` block wholesale and deleted `at_start` | "D1 started with zero lessons" is B6's whole design, and the day making the claim was erasing it (§12 R11) |
+| **D22** | `memory_hit` read `day.jsonl`'s `reinjected`, a post-compaction column empty on every day ever run (0→102); `interrupted_by` matched a phrase the harness never writes (0→19) | both are §9.2 labels, and §9.2 says B6's post-hoc analysis comes back to them |
+| **D23** | check (a) searched the whole report for a serial, `[last actions]` included, so a stack the model had just BANKED counted as "the report showed it" | it turned a **model** error into a **harness** one, and §12 re-runs harness days without counting them. Pair 2's D2 was `harness [a]`; it is `model` |
+
+D23's direction is the one to remember: a classifier that is wrong in the model's favour
+deletes the results the project is trying to collect. B1's two (a) findings were re-checked
+and still fire — those were D8's death race, fixed at the tool by P2-E, not here.
