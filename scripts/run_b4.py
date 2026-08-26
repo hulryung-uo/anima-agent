@@ -365,8 +365,22 @@ def turn_index(run_dir: Path) -> dict[int, int]:
 def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
     """§8.3's three clauses over the two processes' files, plus §8.2's eight rows."""
     meta = json.loads((run_dir / "meta.json").read_text())
-    rows = [json.loads(t) for t in
-            (run_dir / "tool_calls.jsonl").read_text().splitlines() if t.strip()]
+    # D18. A day whose staging failed leaves a `meta.json` and no `tool_calls.jsonl` at
+    # all, and this used to raise `FileNotFoundError` on top of the message that had
+    # already said what went wrong. The B4 verdict for such a day is `fixture_failed`,
+    # which is a transport finding rather than a model one — it still has to be
+    # WRITTEN, and a crash writes nothing.
+    calls_path = run_dir / "tool_calls.jsonl"
+    rows = [json.loads(t) for t in calls_path.read_text().splitlines()
+            if t.strip()] if calls_path.exists() else []
+    if meta.get("staging_error") or not (run_dir / "resume.json").exists():
+        return {"benchmark": "B4", "arm": arm, "run_id": meta.get("run_id"),
+                "scenario": meta.get("scenario"), "tag": meta.get("tag"),
+                "passed": False, "b4_not_reached": "fixture_failed",
+                "staging_error": meta.get("staging_error"),
+                "stop": meta.get("stop"), "reap": reap_info,
+                "killed_at": killer.killed_at or {},
+                "not_reached": killer.last_reason or "the day never staged"}
     state_after = resume_mod.read_resume(run_dir)
     killed_at = killer.killed_at or {}
     # C15: the restart seeds `tool_call_idx` from `resume.json`, so "after the restart"
