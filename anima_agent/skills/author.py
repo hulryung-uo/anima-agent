@@ -617,11 +617,23 @@ WRITE_TOOLS: tuple[str, ...] = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 
 #: Everything the hook is registered for, and the matcher string it is registered with.
 #:
-#: **This is a measured fact, not a reading of the docs.** The first smoke run
-#: registered the hook as `HookMatcher(matcher=None)` — which the SDK forwards to the
-#: CLI verbatim (`_internal/query.py:254`) — and the session wrote `notes.txt` at the
-#: worktree root with the gate recording **no decision at all**. A null matcher matches
-#: nothing. So the matcher is an explicit alternation, in the form the SDK's own
+#: The first smoke run registered the hook as `HookMatcher(matcher=None)` and the session
+#: wrote `notes.txt` at the worktree root with the gate recording **no decision at all**.
+#: That was read at the time as "a null matcher matches nothing", and the comment here said
+#: so as a measured fact. **It is not true, and the correction matters more than the
+#: original claim.** Two probes (2026-08-27, `claude-opus-5`, this exact option set) fired a
+#: null-matcher `PreToolUse` hook on an MCP tool (`mcp__uo__ping`) and, in a second probe
+#: that asked a session to create a file, on a built-in tool as well. Our own
+#: `PostToolUse` cross-check has run with `matcher=None` since the PoC and reports 60-63
+#: hook events per warrior day (`runs/warrior_day-*/meta.json` `backend.hook_events`) — if
+#: a null matcher matched nothing, every one of those numbers would be zero.
+#:
+#: The real cause is in the line above this block: **the model wrote the file with `Bash`,
+#: not `Write`**, and the gate as first written had no Bash rules, so it correctly recorded
+#: no decision about a tool it had nothing to say about. The second probe reproduced exactly
+#: that — asked for a file, the model reached for `Bash`. The explicit alternation below is
+#: kept because naming the gated tools is clearer than relying on a catch-all, not because
+#: the catch-all is broken. So the matcher is an explicit alternation, in the form the SDK's own
 #: docstring gives (`types.py:593-595`: "a tool name like `Bash` or a combination of
 #: tool names like `Write|MultiEdit|Edit`"), and `test_authoring.py` asserts the string
 #: contains every gated tool so a tool added to `WRITE_TOOLS` cannot fall outside it.
