@@ -2638,3 +2638,38 @@ states arise on their own. Two of the three now have a little of that anyway —
 none, because nobody died and nothing used poison in five live days and a gate cannot
 change a fixture. The `recover_death` gate additionally did **not** exercise the branch
 the reflex exists for, and its own release note is what says so.
+
+## 2. The compaction gate (§8.2)
+
+**The registered threshold was not a legal value, and one run cost $0.01 to find out.**
+
+`runs/warrior_day-20260827-103740` ran with `--autocompact 60000` — §8.2's number, 40% of
+B1's observed maximum of 148,591 tokens — and the CLI exited 1 before the model took a
+single turn: `ProcessError: Command failed with exit code 1`, `stop: "error"`, 53 ticks,
+0 turns, 0 tool calls, $0.011.
+
+```
+--autocompact <auto|tokens>   Auto-compact window size (auto, or 100k–1M tokens)
+```
+
+**The flag's own range is 100k–1M.** §8.2 computed 40% of a measured maximum and never
+checked what the tool would accept, and PHASE2-IMPL §12 R5's answer — "yes, and it is
+already implemented" — was true about the plumbing (`llm/claude_sdk.py:312-313` does pass
+it) and untested about the value. Nothing had ever run with a non-default `autocompact`,
+so nothing had ever discovered that the one number the spec named is rejected.
+
+**The correction, and why it is not the experiment being fitted to the data.** The gate
+re-runs at **100,000** — the lowest value the tool will take. What it changes is one
+input; what it does not change is the pass condition, which was and remains `check 1:
+the hook fires at least once`. And it makes the gate **harder**, not easier: 60k was 40%
+of B1's peak and would have been crossed early on any day, while 100k is 67% of it and
+above the 114,557 that the most recent full day actually reached. **So a `hook 0` result
+at 100k is now ambiguous in a way it would not have been at 60k** — it could mean the
+hook does not fire, or it could mean the day never got large enough to make it fire.
+That ambiguity is registered here, before the re-run, so that a null result is read as
+what it is.
+
+**Harness defect D28**: an out-of-range `--autocompact` kills the session with a message
+that names neither the flag nor the range (`Check stderr output for details`), and
+`run_day.py` accepts any string for it. A day that dies at tick 53 for a typo'd flag
+looks, in `meta.json`, almost exactly like a day that died of a shard fault.
