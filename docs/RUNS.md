@@ -2870,3 +2870,68 @@ date-ordering confound D7 and B6 were about.
 
 **So B7's nine days are handed forward as one block, three arms together.** The day it
 cost was spent keeping a registered condition, which is what a pre-registration is for.
+
+## 7. R-B — the plumbing reached the search and then dropped everything it found
+
+**Pair 1, `rb-p1-d1` = `runs/warrior_day-20260827-104938`.** `--memory-in-report` on,
+`meta.memory.in_report_enabled: true`. The day was clean: `day_over`, `deaths: 0`, banked
+**1798**.
+
+**`memory.jsonl` says the new carry point fired four times and found real lessons:**
+
+```
+recall topk:report  hits 1  ['places.md']
+recall topk:report  hits 2  ['lessons/loot-only-moves-gold-into-my.md',
+                             'lessons/when-attack-reports-a-kill-with.md']
+recall topk:report  hits 2  ['places.md', 'lessons/a-melee-attack-that-hangs-with.md']
+recall topk:report  hits 2  ['lessons/the-bank-box-stays-open-as.md',
+                             'lessons/loot-a-corpse-the-instant-it.md']
+```
+
+**And `meta.memory.reached_messages` is `0`. `carried_in_report` is `0`.** Every one of
+those four blocks was searched for, found, and thrown away before it reached a message.
+
+**Why, exactly.** `MemoryStore.report_block` ends with `_fit(lines, budget)`, and `_fit`
+takes *whole lines only* — "a truncated memory is a memory that lies"
+(`memory/store.py:942`). The budget is `REPORT_MAX_CHARS = 200`. Reproduced against the
+live store:
+
+```
+budget: 200
+  len=207  Loot a corpse the instant it drops: a living ettin will rummage an unlooted …
+  len=241  loot() only moves gold into my backpack — the bank box stays at 0 until I …
+fitted: []
+```
+
+**A single rendered lesson line is longer than the entire budget**, so `_fit` returns
+`[]`, `_carried` is never called, and the counter never moves. It is not that the block
+was rarely useful — **it could never be carried at all.**
+
+**§1.2's own arithmetic is what is wrong, and it is wrong mechanically.** The registration
+says *"the block is `k=2`, a 200-character cap"* and reasons that eight of them cost
+≤ 1,600 characters. Two lines at 200 characters requires lines of ~100. The lessons this
+project actually writes are 158–241 characters rendered — `remember()`'s own limit is 600
+bytes for lesson plus evidence. So `k=2` at 200 was never satisfiable by one line, let
+alone two. The same arithmetic makes `WAKE_MAX_CHARS = 400` (deliberately double, per the
+comment) carry **one** line where it intends two.
+
+**This is §1.2's registered failure branch (1), word for word**: *"plumbing defect, not a
+model result, and the day is re-run rather than read"*. `scripts/classify.py`'s check
+**(o)** fires on it mechanically — `meta.memory.reached_messages < 3` — which is what
+check (o) was added for.
+
+**So R-B is not judged on these days, and the second pair was not run.** A second pair
+costs two live days to measure the same defect twice; the registration's response to
+branch (1) is to repair and re-run, not to accumulate. **What R-B needs before it can be
+measured at all is one number**: a report budget that can hold `k` whole lines of the
+length this project's `remember()` permits. Changing it is an experiment change and gets
+its own registration — the same rule that made R-B need one in the first place — so it is
+**not** changed here, at the end of the run that discovered it.
+
+**Harness defect D31**: `REPORT_MAX_CHARS = 200` with `k = 2` cannot carry one line, and
+nothing failed loudly — `report_block` returns `""`, which is indistinguishable from
+"nothing relevant was found". The four `topk:report` rows in `memory.jsonl` are the only
+evidence the search ever happened, and they are in a different file from the counter that
+reads zero. B6 measured `memory_reached_messages == 2` and could not tell "memory did not
+help" from "memory was not there"; R-B was built to answer that and hit the same wall one
+layer down.
