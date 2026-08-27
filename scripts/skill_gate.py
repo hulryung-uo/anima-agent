@@ -329,15 +329,38 @@ def restock_prey(gm: Any, scene: Any, want: int) -> dict:
     what it just spawned, the pin misses, and a silent zero looks like a skill that
     could not find anything to fight).
     """
-    from anima_agent.staging.warrior import PREY, stage_pinned_prey
+    from anima_agent.staging.warrior import PREY, is_hostile, stage_pinned_prey
 
     if want <= 0:
         return {"wanted": 0, "pinned": 0, "at": []}
     sx, sy, sz = scene.stand
+    # D35. **Top up to `want`, never add `want`.** This spawned `want` unconditionally
+    # once before each window, so the skill window inherited whatever the control window
+    # had not killed — and the control window is a `noop`, which kills nothing. With
+    # `hunt_one`'s `prey = 3` the skill therefore met **six** Ettins where its control
+    # met three: `survive` took the body at `hp 59/150, 6 hostiles within 6`, all three
+    # calls came back `interrupted`, and the gate recorded a skill that "did not satisfy
+    # the task" when what it had actually done was yield to a reflex exactly as §2 tells
+    # it to.
+    #
+    # The docstring above already states the rule this broke — *"it must present BOTH of
+    # its windows with the same pocket"*. `PreyWatcher` counts what is near and spawns
+    # the difference (`staging/warrior.py`'s `target - near`); this is the same
+    # arithmetic, and `alive` is deliberately not filtered on `hits` (D34).
+    alive = 0
+    try:
+        obs = scene.ipc.observe()
+        me = obs.player.serial
+        alive = sum(1 for m in obs.mobiles
+                    if m.serial != me and is_hostile(m)
+                    and max(abs(m.pos.x - sx), abs(m.pos.y - sy)) <= 12)
+    except Exception:  # noqa: BLE001 - an unreadable pocket tops up to `want`, as before
+        alive = 0
+    need = max(0, want - alive)
     # `scene.diagonals` are already `PREY_GAP`-scaled offsets from the stand
     # (`_stage_with_gm`), filtered at staging time by whether the ground allows the
     # round trip — so a pocket that only cleared two of the four honestly offers two.
-    spots = list(scene.diagonals)[:want]
+    spots = list(scene.diagonals)[:need]
     results = []
     for dx, dy in spots:
         spot = (sx + dx, sy + dy)
@@ -348,7 +371,7 @@ def restock_prey(gm: Any, scene: Any, want: int) -> dict:
         except Exception as exc:   # noqa: BLE001 — an empty pocket is a result, not a crash
             outcome = f"error: {type(exc).__name__}: {exc}"
         results.append({"at": list(spot), "outcome": outcome})
-    return {"wanted": want, "offered": len(spots), "at": results,
+    return {"wanted": want, "alive_before": alive, "offered": len(spots), "at": results,
             "pinned": sum(1 for r in results if r["outcome"] == "pinned")}
 
 
