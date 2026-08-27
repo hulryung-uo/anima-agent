@@ -2809,68 +2809,7 @@ thing to measure. **Registered measurement**: B7's `authored` arm counts
 `outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately
 from the other two arms.
 
-## 5. B2-solo — two of the three prerequisites exist, and the missing one is live staging
-
-§7.4 registered this as an attempt with no pass condition, and registered in advance what
-to write if a prerequisite was missing: *"not attempted, because X"*, and that this is a
-complete result. It named three prerequisites. They were checked before anything was run:
-
-| prerequisite | state |
-|---|---|
-| `gump_reply` (P3-B) | **exists** — `tools/v3.py:93-170`, and `tests/test_gump_reply.py` has 12 cases |
-| `MockBody` mining / smelting / crafting (P3-B) | **exists** — `anima2/mock_ext.py:697-760`, with anima2's own measured constants: `ORE_GRAPHIC 0x19B9`, `DAGGER_INGOT_COST 3`, buttons 22/16/21 |
-| Minoc staging (`stage_miner`) | **does not exist.** `anima_agent/staging/` holds `warrior.py` and `shard.py` and nothing else; `GmControl.setup_miner` (`anima2/control.py:366`) is the vendored GM primitive, not a staged pocket |
-
-**So B2-solo was not attempted live, and the reason is Minoc staging.** That is §7.4's
-registered sentence and it is being used as registered rather than argued around.
-
-**More than "not attempted", though, and the difference is worth the two lines.** The
-chain B2-solo is *for* — dig ore, smelt it, craft a dagger through a menu — **runs
-offline today**, and `tests/test_gump_reply.py::test_the_mock_chain_needs_no_new_tool
-_beyond_it` is the proof: it mines, smelts and makes a dagger, and asserts that the only
-verbs used are `use`, `target` and `gump_reply` — two of which are the PoC's. §0.3's
-claim was that B2 is "a one-line hole" rather than an impossibility, and that claim is
-now tested. What is missing is a pocket on the shard to run it in, which is a staging
-module and not a capability.
-
-## 6. B7 does not run today, and §5.3 is the reason
-
-Caught by a smoke test on the library path before nine live days were spent on it.
-
-`Library.choose` refuses a skill whose `promoted` date is on or after today
-(`skills/library.py:508`), with the sentence *"the session's tool set is fixed when it
-opens — a skill registered today is exposed tomorrow (§5.3)"*. Run against the three real
-candidates:
-
-```
-today=2026-08-27 (promotion day) -> exposed=[]                       (3 refusals)
-today=2026-08-28                 -> exposed=[bank_all, gear_up, hunt_one]  (all compile)
-```
-
-`run_day.py` has no `--today` passthrough, and the absence looks deliberate.
-
-**This is the design, not a defect, and B8 is what makes it load-bearing.** §5.3's stated
-reason is a transport constraint — a session's tool set is fixed when it opens — and B7
-opens a new session per day, so that reason alone would be satisfied by promoting at
-11:00 and running at 11:10. But **B8's definition is "the NEXT day L2 retrieves or calls
-it"**, and that is PLAN §9's first clause word for word. Promote today and expose today,
-and B8 is unmeasured by construction. Back-dating the row is falsifying the record and
-was not considered.
-
-**The decision, and it was the coordinator's**: do not add the passthrough. Adding a hole
-to a design rule in order to get a result a few hours earlier, at the price of leaving a
-pre-registered benchmark unmeasured, is the trade this project has refused since anima2.
-
-**And the `none` arm does not run today either** — which corrects this task's own first
-instinct. §7.2 registered `none` as *"run concurrently even though 14 days of history
-exist, because `tools_sha` differs"*. **Concurrency is the registered condition.** Running
-`none` today and the two skill arms tomorrow would break it and re-admit exactly the
-date-ordering confound D7 and B6 were about.
-
-**So B7's nine days are handed forward as one block, three arms together.** The day it
-cost was spent keeping a registered condition, which is what a pre-registration is for.
-
-## 7. R-B — the plumbing reached the search and then dropped everything it found
+## 5. R-B — the plumbing reached the search and then dropped everything it found
 
 **Pair 1, `rb-p1-d1` = `runs/warrior_day-20260827-104938`.** `--memory-in-report` on,
 `meta.memory.in_report_enabled: true`. The day was clean: `day_over`, `deaths: 0`, banked
@@ -3030,3 +2969,64 @@ time. §1.2's branch (1) says repair and re-run; it does not say accumulate.
 **zero** times — the same finding B6 published, unchanged by a day that had 13 lessons on
 disk. R-B was the repair registered *instead of* telling the model to call `recall`. It
 has not yet been given a fair test, and when it is, this row is what it has to move.
+
+## 6. B2-solo — two of the three prerequisites exist, and the missing one is live staging
+
+§7.4 registered this as an attempt with no pass condition, and registered in advance what
+to write if a prerequisite was missing: *"not attempted, because X"*, and that this is a
+complete result. It named three prerequisites. They were checked before anything was run:
+
+| prerequisite | state |
+|---|---|
+| `gump_reply` (P3-B) | **exists** — `tools/v3.py:93-170`, and `tests/test_gump_reply.py` has 12 cases |
+| `MockBody` mining / smelting / crafting (P3-B) | **exists** — `anima2/mock_ext.py:697-760`, with anima2's own measured constants: `ORE_GRAPHIC 0x19B9`, `DAGGER_INGOT_COST 3`, buttons 22/16/21 |
+| Minoc staging (`stage_miner`) | **does not exist.** `anima_agent/staging/` holds `warrior.py` and `shard.py` and nothing else; `GmControl.setup_miner` (`anima2/control.py:366`) is the vendored GM primitive, not a staged pocket |
+
+**So B2-solo was not attempted live, and the reason is Minoc staging.** That is §7.4's
+registered sentence and it is being used as registered rather than argued around.
+
+**More than "not attempted", though, and the difference is worth the two lines.** The
+chain B2-solo is *for* — dig ore, smelt it, craft a dagger through a menu — **runs
+offline today**, and `tests/test_gump_reply.py::test_the_mock_chain_needs_no_new_tool
+_beyond_it` is the proof: it mines, smelts and makes a dagger, and asserts that the only
+verbs used are `use`, `target` and `gump_reply` — two of which are the PoC's. §0.3's
+claim was that B2 is "a one-line hole" rather than an impossibility, and that claim is
+now tested. What is missing is a pocket on the shard to run it in, which is a staging
+module and not a capability.
+
+## 7. B7 does not run today, and §5.3 is the reason
+
+Caught by a smoke test on the library path before nine live days were spent on it.
+
+`Library.choose` refuses a skill whose `promoted` date is on or after today
+(`skills/library.py:508`), with the sentence *"the session's tool set is fixed when it
+opens — a skill registered today is exposed tomorrow (§5.3)"*. Run against the three real
+candidates:
+
+```
+today=2026-08-27 (promotion day) -> exposed=[]                       (3 refusals)
+today=2026-08-28                 -> exposed=[bank_all, gear_up, hunt_one]  (all compile)
+```
+
+`run_day.py` has no `--today` passthrough, and the absence looks deliberate.
+
+**This is the design, not a defect, and B8 is what makes it load-bearing.** §5.3's stated
+reason is a transport constraint — a session's tool set is fixed when it opens — and B7
+opens a new session per day, so that reason alone would be satisfied by promoting at
+11:00 and running at 11:10. But **B8's definition is "the NEXT day L2 retrieves or calls
+it"**, and that is PLAN §9's first clause word for word. Promote today and expose today,
+and B8 is unmeasured by construction. Back-dating the row is falsifying the record and
+was not considered.
+
+**The decision, and it was the coordinator's**: do not add the passthrough. Adding a hole
+to a design rule in order to get a result a few hours earlier, at the price of leaving a
+pre-registered benchmark unmeasured, is the trade this project has refused since anima2.
+
+**And the `none` arm does not run today either** — which corrects this task's own first
+instinct. §7.2 registered `none` as *"run concurrently even though 14 days of history
+exist, because `tools_sha` differs"*. **Concurrency is the registered condition.** Running
+`none` today and the two skill arms tomorrow would break it and re-admit exactly the
+date-ordering confound D7 and B6 were about.
+
+**So B7's nine days are handed forward as one block, three arms together.** The day it
+cost was spent keeping a registered condition, which is what a pre-registration is for.
