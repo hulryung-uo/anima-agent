@@ -3116,3 +3116,63 @@ contingency: without `hunt_one` the predicted saving falls from −27 tool calls
 So B7's ceiling arm carries `gear_up` and `bank_all` only, and **B7 is now predicted to
 fail** — with the reason being "the biggest block could not be made into a skill", which
 `authoring.jsonl` and this gate together say, rather than "skills do not help".
+
+### The `authored` arm — and it inverted §7.3's prediction a second time
+
+| skill | stage 1 | stage 2 | stage 3 | run |
+|---|---|---|---|---|
+| `hunt_one` | 3/3 | **pass** | **pass** — fitness **109.6233** vs control **0.0000** | `runs/gate-hunt_one-20260827-115103` |
+| `bank_all` | 3/3 | **pass** | **pass** — fitness **5.8340** vs control **2.0067** | `runs/gate-bank_all-20260827-115717` |
+| `gear_up` | 3/3 | **fail** | — | `runs/gate-gear_up-20260827-114458` |
+
+**The model's `hunt_one` did what ours could not, in the same pocket under the same cap.**
+Call 3 came back `done — target 0x00004D48, died, attacks 1, corpses_emptied 1`: a kill
+and a loot, satisfying `_hunted_one`'s two conditions. The hand-written one, three
+attempts and a fair pocket later, never landed a kill. The difference is in the shape:
+ours spends one 60-second `attack` and is done, the model's runs **up to four bouts**
+across calls and wears the target down between them — so a bout that times out is not a
+wasted call, it is progress the next call inherits.
+
+**And the authored `gear_up` failed live having passed stage 1 3/3 — which is what stage
+2 is for.** Six `equip`s, every one `done`: `put_on 6, refused 0, wearable_found 6`. The
+task predicate is `wearable_pack_serials(first) <= worn_serials(last)` — *everything*
+wearable that was in the pack is now worn — and the hand version does **seven**. The
+model's version skips an item whose graphic already appears among the worn ones:
+
+```python
+worn_graphics = [w["graphic"] for w in worn()]
+...
+if item["graphic"] in worn_graphics: continue
+```
+
+which is a sound heuristic against putting on a second helm and wrong against a plate
+piece that shares a layer with the clothing the character starts in. **The model
+documented this risk itself** in `report.json` before any of it ran — *"`pack()`'s layer
+is the layer an item can occupy … a two-handed weapon that also blocks the shield layer
+cannot be detected"* and *"cannot tell a spare set from an upgrade"* — and the live gate
+found exactly it. `MockBody` passed it three times out of three because the mock's pack
+has no such collision.
+
+**§7.3's registered prediction is inverted, in the same direction, for the second time.**
+It said *"`gear_up` passes and `hunt_one` fails on the first attempt"*, on the reasoning
+that `gear_up` is seven identical steps with no decision and `hunt_one` branches. Live it
+is exactly the other way round: the branching one passes and the "no decision" one fails,
+because the decision `gear_up` actually contains — *is this pack item the one that should
+occupy this layer* — was never counted as a decision at all.
+
+**§7.3's pass line is met**: it registered *"two of three promoted is a pass"* for B8's
+first half, and two of three are promoted.
+
+## 10. Promotion, done
+
+`library.json`, through `scripts/skill_promote.py --promote`, nothing edited by hand:
+
+| skill | version | fitness vs control | primitives | worst-case calls | promoted |
+|---|---|---|---|---|---|
+| `hunt_one` | 1 | 109.6233 / 0.0000 | `attack`, `loot`, `wait` | 11 | 2026-08-27 |
+| `bank_all` | 1 | 5.8340 / 2.0067 | `drop_into`, `pick_up`, `use` | 72 | 2026-08-27 |
+
+Both authored by `claude-opus-5`, reviewed by the coordinator agent (§4 — **not a
+human**), and reversible. `gear_up` is **not** promoted: `--promote` refuses a skill that
+did not pass all three stages, and it was allowed to refuse rather than being worked
+around.

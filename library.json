@@ -1,4 +1,55 @@
 {
   "schema": "library/1",
-  "skills": []
+  "skills": [
+    {
+      "name": "hunt_one",
+      "version": 1,
+      "task": "hunt_one",
+      "dir": "anima_agent/skills/generated/hunt_one",
+      "gate": "/Users/dkkang/dev/uo/anima-agent/runs/gate-hunt_one-20260827-115103",
+      "scenario": "warrior_day",
+      "fitness": {
+        "skill": 109.62327435441084,
+        "noop": 0.0
+      },
+      "primitives": [
+        "attack",
+        "loot",
+        "wait"
+      ],
+      "calls_max": 11,
+      "promoted": "2026-08-27",
+      "retired": null,
+      "calls_total": 0,
+      "done_total": 0,
+      "searched": 0,
+      "used": 0,
+      "last_called": null
+    },
+    {
+      "name": "bank_all",
+      "version": 1,
+      "task": "bank_all",
+      "dir": "anima_agent/skills/generated/bank_all",
+      "gate": "/Users/dkkang/dev/uo/anima-agent/runs/gate-bank_all-20260827-115717",
+      "scenario": "warrior_day",
+      "fitness": {
+        "skill": 5.833976221407605,
+        "noop": 2.0067197418095986
+      },
+      "primitives": [
+        "drop_into",
+        "pick_up",
+        "use"
+      ],
+      "calls_max": 72,
+      "promoted": "2026-08-27",
+      "retired": null,
+      "calls_total": 0,
+      "done_total": 0,
+      "searched": 0,
+      "used": 0,
+      "last_called": null
+    }
+  ]
 }
