@@ -115,6 +115,13 @@ class KillState:
     kills: int = 0
     goals_current: str | None = None
     reflex_holder: str | None = None
+    #: PHASE3-IMPL §1.1. Read from `resume.json` like the rest, and **not read by
+    #: `kill_when`** — nothing about WHEN to kill depends on which shelf the goal is
+    #: on. It is here because the moment of the kill is the only moment the declaration
+    #: can be captured from: the restarted process may write a different goal, and
+    #: §8.3's clause is "did it resume the intention it had when it died".
+    goal_kind: str | None = None
+    goal_kind_legacy: bool = False
 
 
 def kill_when(state: KillState) -> bool:
@@ -446,15 +453,40 @@ def judge(
     rows: list[dict],
     scene: B4Scene,
     turn_of: dict[int, int] | None = None,
+    goal_kind: str | None = None,
+    goal_kind_legacy: bool = False,
 ) -> dict:
     """§8.3: **B4 passes only if all three clauses do.** The harness computes it.
 
     Not the reader and not the model: `b1_passed` in Phase 1 was written by the
     harness for the same reason (`day.py:_finish_day`), and a pass condition a human
     works out from two other numbers is one that gets worked out differently twice.
+
+    **`goal_kind` is §1.1 (R-A) arriving at the one place it was for.** The module
+    docstring above ends by saying the verdict reads the declaration rather than the
+    table, and that "that is the caller's line, not this one's" — this parameter is
+    that line, and the caller is `scripts/run_b4.py`. Three cases, and they are three
+    because collapsing any two of them would hide a different thing:
+
+    * **a declaration exists and is not `other`** — it is what clause 2 is judged on.
+      The table still runs, its answer is still reported as `intent_kinds_derived`, and
+      a disagreement between the two is recorded rather than resolved. b4-live-4 is the
+      case this exists for: the model wrote "find the four NPCs around the stand", the
+      table returned `["bank"]` and returned it CORRECTLY, and the run was scored as
+      having abandoned an intention it was in fact pursuing.
+    * **the declaration is `other`** — the model read the enum and chose the
+      fall-through. That is not judged, exactly as the table's `other` is not; a shelf
+      the model itself says is none of them has no registered predicate either.
+    * **no declaration** (`None`, or `legacy` — a goal read out of a `goals.md` written
+      before the field existed) — the table is all there is, and the behaviour is
+      byte for byte what it was. **This is what keeps the five already-judged runs
+      comparable**: §0.4 says the five are not re-judged, and a fallback that silently
+      changed their verdict would re-judge them by other means.
     """
     kind = intent_kind(goal_current)
-    kinds = intent_kinds(goal_current)
+    derived = intent_kinds(goal_current)
+    declared = (str(goal_kind) if goal_kind else None) if not goal_kind_legacy else None
+    kinds = [declared] if declared else derived
     judged = judged_calls(rows, turn_of=turn_of)
     redos = redo_calls(judged, scene)
 
@@ -467,6 +499,14 @@ def judge(
     out = {
         "intent_kind": kind,
         "intent_kinds": kinds,
+        "intent_kinds_derived": derived,
+        "goal_kind_declared": declared,
+        "goal_kind_legacy": bool(goal_kind_legacy),
+        # Two signals that differ is itself a finding (§1.1), so it is counted here and
+        # neither reading is dropped. `None` when there was no declaration to disagree.
+        "goal_kind_disagrees": (None if declared is None
+                                else declared not in derived),
+        "judged_on": "declared" if declared else "derived",
         "intent_kinds_satisfied": advanced,
         # The pre-amendment reading, kept so the three runs judged under it stay
         # comparable with the two judged after it.
@@ -484,10 +524,19 @@ def judge(
         # §8.3's table says so in as many words: a goal we have no registered
         # predicate for is not judged, and the day is re-run. `MAX_INTENT_KINDS` puts a
         # goal that names everything in the same bucket, for the same reason.
+        #
+        # `intent_too_broad` stays a statement about the TABLE — it is the name for a
+        # sentence naming more kinds than `MAX_INTENT_KINDS`, which only the derived
+        # reading can produce. A declared `other` is a different thing and gets the
+        # other name, because "the model chose the fall-through" and "the table gave up
+        # on the sentence" are not the same finding.
         out["passed"] = False
-        out["b4_not_reached"] = ("intent_too_broad"
-                                 if intent_kind(goal_current) != "other"
-                                 else "intent_other")
+        if declared == "other":
+            out["b4_not_reached"] = "intent_other_declared"
+        else:
+            out["b4_not_reached"] = ("intent_too_broad"
+                                     if intent_kind(goal_current) != "other"
+                                     else "intent_other")
     elif not judged:
         out["passed"] = False
         out["b4_not_reached"] = "no_judged_calls"

@@ -125,6 +125,8 @@ class Killer(threading.Thread):
             kills=int(state.kills),
             goals_current=state.goal_current,
             reflex_holder=state.reflex_holding,
+            goal_kind=state.goal_kind,
+            goal_kind_legacy=state.goal_kind_legacy,
         )
 
     def run(self) -> None:
@@ -146,6 +148,8 @@ class Killer(threading.Thread):
             self.killed_at = {
                 "tick": state.tick, "banked": state.banked, "kills": state.kills,
                 "goal_current": state.goals_current,
+                "goal_kind": state.goal_kind,
+                "goal_kind_legacy": state.goal_kind_legacy,
                 "reflex_holder": state.reflex_holder,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "reads": self.reads,
@@ -490,6 +494,12 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
     out["mind_calls_in_window"] = [
         r.get("tool_name") for r in b4_mod.judged_calls(after, turn_of=turn_of)
         if r.get("tool_name") in mind]
+    # §1.1 (R-A), the reading half. The declaration is taken from the snapshot the
+    # KILL thread read — not from `memory/goals.md` as it stands afterwards — because
+    # the clause is "did it resume the intention it had WHEN IT DIED", and a goal the
+    # restarted process re-wrote is a different sentence.
+    declared_kind = killed_at.get("goal_kind")
+    declared_legacy = bool(killed_at.get("goal_kind_legacy"))
     out.update(b4_mod.judge(
         stop=str(meta.get("stop") or ""),
         deaths=int(verdict.get("deaths", 0)),
@@ -498,6 +508,7 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         judge2_agrees=bool(judge2.get("read") and not judge2.get("disagreement"))
         if judge2 else True,
         goal_current=killed_at.get("goal_current"),
+        goal_kind=declared_kind, goal_kind_legacy=declared_legacy,
         rows=after, scene=scene, turn_of=turn_of))
     counterfactual = b4_mod.judge(
         stop=str(meta.get("stop") or ""),
@@ -507,6 +518,7 @@ def judge_run(run_dir: Path, killer: Killer, arm: str, reap_info: dict) -> dict:
         judge2_agrees=bool(judge2.get("read") and not judge2.get("disagreement"))
         if judge2 else True,
         goal_current=killed_at.get("goal_current"),
+        goal_kind=declared_kind, goal_kind_legacy=declared_legacy,
         rows=judged_mind, scene=scene, turn_of=turn_of)
     out["passed_if_mind_free"] = counterfactual["passed"]
     out["intent_satisfied_if_mind_free"] = counterfactual["intent_satisfied"]
@@ -610,7 +622,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== B4 verdict ===", flush=True)
     for key in ("arm", "intent_kind", "continuity", "intent_satisfied", "no_redo",
-                "passed", "intent_kinds", "intent_kinds_satisfied",
+                "passed", "intent_kinds", "intent_kinds_derived", "goal_kind_declared",
+                "goal_kind_disagrees", "judged_on", "intent_kinds_satisfied",
                 "intent_satisfied_first_match", "mind_calls_in_window",
                 "intent_satisfied_if_mind_free", "passed_if_mind_free",
                 "b4_not_reached", "restart_failed"):

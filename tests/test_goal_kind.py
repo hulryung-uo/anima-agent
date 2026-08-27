@@ -355,3 +355,146 @@ def test_every_declarable_kind_except_other_has_a_predicate():
             continue
         tools, _label = b4_mod.INTENT_TOOLS[kind]
         assert tools, f"{kind} is declarable and no tool can advance it"
+
+
+# --- the reading half: the verdict uses the declaration (P3-F) --------------------------
+#
+# §1.1 stops halfway on its own: it records the declaration and leaves "which of the two
+# the verdict reads" to the caller. These are that half, and the case they exist for is
+# b4-live-4 — a goal the table read CORRECTLY and read wrong.
+
+def _judge(goal_text, rows_, scene, **kw):
+    """`b4.judge` with the four clauses that are not about intent already satisfied."""
+    return b4_mod.judge(stop="day_over", deaths=0, banked_final=10, banked_at_kill=10,
+                        judge2_agrees=True, goal_current=goal_text,
+                        rows=rows_, scene=scene, **kw)
+
+
+def _explore_rows():
+    def row(idx, tool, mobiles, pos):
+        return {"tool_call_idx": idx, "tool_name": tool, "tool_input": {},
+                "obs_before": {"mobiles": [{"serial": s} for s in mobiles],
+                               "player": {"pos": {"x": pos[0], "y": pos[1]}}}}
+    rows_ = [row(0, "walk_to", [1], (100, 100)),
+             row(1, "look", [1], (106, 100)),
+             row(2, "look", [1, 2], (106, 100))]
+    revealed, outward = b4_mod.explore_sets(rows_)
+    return rows_, b4_mod.B4Scene(revealed=revealed, outward=outward)
+
+
+def test_b4_live_4_passes_on_the_declaration_and_failed_on_the_table():
+    """The whole of R-A's reading half, on the sentence that produced it.
+
+    b4-live-4's goal was *"Gear up (plate + katana), find the four NPCs around the
+    stand, then earn gold and bank it."* The table returns `["bank"]` — correctly, since
+    "bank" is in the sentence and no row of it holds "find" — and the run was scored as
+    having abandoned an intention it was in fact pursuing. Declared `explore`, the same
+    three calls satisfy it.
+    """
+    goal = ("Gear up (plate + katana), find the four NPCs around the stand, "
+            "then earn gold and bank it.")
+    rows_, scene = _explore_rows()
+
+    table = _judge(goal, rows_, scene)
+    assert table["intent_kinds"] == ["bank"]
+    assert table["intent_satisfied"] is False
+    assert table["judged_on"] == "derived"
+
+    declared = _judge(goal, rows_, scene, goal_kind="explore")
+    assert declared["intent_kinds"] == ["explore"]
+    assert declared["intent_satisfied"] is True
+    assert declared["judged_on"] == "declared"
+    # Neither reading is dropped, and the disagreement is a number rather than a choice.
+    assert declared["intent_kinds_derived"] == ["bank"]
+    assert declared["goal_kind_disagrees"] is True
+
+
+def test_a_legacy_goal_is_judged_by_the_table_exactly_as_before():
+    """§0.4: the five already-judged runs are not re-judged, and this is what stops it.
+
+    A `goals.md` written before the field existed has `kind` filled in from the derived
+    reading, so passing it through as a declaration would look like agreement and would
+    quietly re-judge those five by other means. `legacy` is why it does not.
+    """
+    goal = ("Gear up (plate + katana), find the four NPCs around the stand, "
+            "then earn gold and bank it.")
+    rows_, scene = _explore_rows()
+    out = _judge(goal, rows_, scene, goal_kind="bank", goal_kind_legacy=True)
+    assert out["judged_on"] == "derived"
+    assert out["intent_kinds"] == ["bank"]
+    assert out["goal_kind_declared"] is None
+    assert out["goal_kind_disagrees"] is None
+    # Every judged field is identical; the one that differs is the flag recording WHY
+    # the table was used, which is the record and not the verdict.
+    plain = _judge(goal, rows_, scene)
+    assert {k: v for k, v in out.items() if k != "goal_kind_legacy"} == \
+           {k: v for k, v in plain.items() if k != "goal_kind_legacy"}
+    assert out["goal_kind_legacy"] is True and plain["goal_kind_legacy"] is False
+
+
+def test_a_declared_other_is_not_judged_and_says_which_other_it_was():
+    """The model reading the enum and choosing the fall-through is its own finding.
+
+    It is not `intent_too_broad` — that name belongs to a SENTENCE naming more kinds
+    than the bound, which only the table can produce — and collapsing the two would put
+    a model's answer and a table's failure under one word.
+    """
+    rows_, scene = _explore_rows()
+    out = _judge("wander about a bit", rows_, scene, goal_kind="other")
+    assert out["passed"] is False
+    assert out["b4_not_reached"] == "intent_other_declared"
+
+    everything = "wear armour, attack and loot, buy bandages, then bank the deposit"
+    table = _judge(everything, rows_, scene)
+    assert table["b4_not_reached"] == "intent_too_broad"
+
+
+def test_the_declaration_is_not_subject_to_the_derived_bound():
+    """`MAX_INTENT_KINDS` bounds a sentence, and a declaration is one word.
+
+    The same claim `test_max_intent_kinds_applies_to_the_derived_path_and_not_the
+    _declared_one` makes about the store, now about the verdict: a goal whose text names
+    everything is unjudgeable by the table and perfectly judgeable by the pick.
+    """
+    everything = "wear armour, attack and loot, buy bandages, then bank the deposit"
+    rows_, scene = _explore_rows()
+    assert _judge(everything, rows_, scene)["intent_kinds"] == ["other"]
+    out = _judge(everything, rows_, scene, goal_kind="explore")
+    assert out["intent_kinds"] == ["explore"]
+    assert out["intent_satisfied"] is True
+
+
+def test_the_declaration_crosses_the_sigkill_in_resume_json(tmp_path):
+    """A declaration the kill thread cannot read is a declaration the verdict cannot use.
+
+    The thread that judges lives outside the killed process and reads one file. This is
+    the assertion that §1.1's field is actually in it — `run_b4.py::Killer.read` builds
+    its `KillState` from exactly these attributes.
+    """
+    from anima_agent.controller import resume as resume_mod
+
+    root = tmp_path / "memory" / PERSONA
+    store = MemoryStore(root, PERSONA)
+    store.set_goal("find the four NPCs around the stand", "explore")
+
+    class _Clock:
+        def elapsed(self):
+            return 210
+
+    class _Controller:
+        memory = store
+        clock = _Clock()
+        day_ticks = 1200
+
+    state = resume_mod.snapshot(_Controller())
+    assert state.goal_kind == "explore"
+    assert state.goal_kind_legacy is False
+    # And it survives the round trip through the file the other process reads.
+    back = resume_mod.ResumeState.from_dict(state.to_dict())
+    assert back.goal_kind == "explore" and back.goal_kind_legacy is False
+
+    kill_state = b4_mod.KillState(goal_kind=back.goal_kind,
+                                  goal_kind_legacy=back.goal_kind_legacy)
+    assert kill_state.goal_kind == "explore"
+    # And it is NOT part of §8.1's predicate — the moment to kill does not depend on it.
+    assert b4_mod.kill_when(kill_state) is False

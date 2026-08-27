@@ -196,6 +196,25 @@ RESTART_BRIDGE_LOG = "bridge-restart-{n}.log"
 DAY_GM_COMMANDS: tuple[str, ...] = ("[Add ", "[Set CantWalk true", "[Delete", "[Get ",
                                     "[Go ", "[Self Set Hidden true")
 
+#: PHASE3-IMPL §8.1 and §12 R6. The commands a **forced-state gate** may issue, and the
+#: only context in which a GM may touch the character at all.
+#:
+#: The three gates exist because `recover_death`, `cure` and `reconnect` have never fired
+#: — not in five live days, not on the mock, not in any of the 96 runs in this repo — and
+#: anima2's answer to "does this path run" was never a benchmark: it was
+#: `live_frame_overdue_gate.py`, which forces the state and watches one code path.
+#:
+#: Forcing the state means `[Kill` and `[Set Poison` aimed at the character, which is
+#: precisely what `DAY_GM_COMMANDS` exists to forbid. So it is a **different list opened
+#: by a different constructor** (`GuardedGm.for_gate`), and the guard is not turned off:
+#: a gate GM that tried to hand the character gold would raise exactly as the day's does.
+#: What is lifted is the player-targeting rule and nothing else — and only a run whose
+#: `phase` is `"gate"` can lift it, so `gm_commands.jsonl` says which kind of run issued
+#: every row. A gate counts toward no pass line (§8.1), and mixing one into a benchmark
+#: day is what R6 is a mitigation for.
+GATE_GM_COMMANDS: tuple[str, ...] = ("[Kill", "[Set Poison", "[Resurrect", "[Get ",
+                                     "[Go ", "[Self Set Hidden true")
+
 
 def warrior_kit(bandages: int = WARRIOR_BANDAGES) -> list[str]:
     """`village.py:3243-3266`'s kit, with the bandage count first."""
@@ -250,24 +269,43 @@ class GuardedGm:
 
     def __init__(self, gm: GmControl, journal: GmJournal, *, player_serial: int,
                  phase: str = "day", allowed: tuple[str, ...] = DAY_GM_COMMANDS,
-                 guard: bool = True):
+                 guard: bool = True, may_target_player: bool = False):
         self.gm = gm
         self.journal = journal
         self.player_serial = player_serial
         self.phase = phase
         self.allowed = allowed
         self.guard = guard
+        #: Only `for_gate` sets this, and only for `GATE_GM_COMMANDS`. It is a separate
+        #: field rather than "guard off" because a forced-state gate still may not do
+        #: the thing §8.2 is actually about — putting gold where the model can bank it.
+        self.may_target_player = bool(may_target_player)
+
+    @classmethod
+    def for_gate(cls, gm: GmControl, journal: GmJournal, *, player_serial: int
+                 ) -> "GuardedGm":
+        """§8.1's GM: the six commands a forced-state gate needs, aimed at the character.
+
+        The separate constructor is §12 R6's mitigation in code. `DAY_GM_COMMANDS` and
+        `GATE_GM_COMMANDS` are disjoint except for the three read-only ones, so no
+        argument to this class can turn a day's GM into a gate's — a caller has to name
+        this method, and naming it stamps `phase: "gate"` on every row it writes.
+        """
+        return cls(gm, journal, player_serial=player_serial, phase="gate",
+                   allowed=GATE_GM_COMMANDS, guard=True, may_target_player=True)
 
     def _check(self, command: str, target: Any) -> None:
         if not self.guard:
             return
-        if isinstance(target, int) and target == self.player_serial:
+        if (isinstance(target, int) and target == self.player_serial
+                and not self.may_target_player):
             raise ForbiddenGmCommand(
                 f"the day's GM may not target the character: {command!r} on "
                 f"0x{target:08X} (§8.2)")
         if not command.startswith(self.allowed):
             raise ForbiddenGmCommand(
-                f"the day's GM may not issue {command!r} — allowed: {self.allowed} (§8.2)")
+                f"the {self.phase}'s GM may not issue {command!r} — "
+                f"allowed: {self.allowed} (§8.2)")
 
     def hide(self) -> None:
         self.journal.record(self.phase, "[Self Set Hidden true", None, True)

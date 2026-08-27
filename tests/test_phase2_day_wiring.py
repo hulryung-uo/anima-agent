@@ -95,7 +95,8 @@ SCRIPT = [
 ]
 
 
-def run_scripted(tmp_path, *, memory=True, reflect=True, producer=None, tools=None):
+def run_scripted(tmp_path, *, memory=True, reflect=True, producer=None, tools=None,
+                 memory_in_report=False):
     """One 40-tick mock day, with as much of §1/§2 wired as the arguments say."""
     log = WatchingLogger.create(tmp_path / "runs", "mock_day")
     store = None
@@ -119,7 +120,8 @@ def run_scripted(tmp_path, *, memory=True, reflect=True, producer=None, tools=No
             scenario, system_prompt_template=SYSTEM_PROMPT_DAY_MIND)
     backend = Script(SCRIPT)
     run = day_mod.run(scenario, backend, log=log, tools=tools,
-                      idle_wake_ticks=8, memory=store, reflect=reflector)
+                      idle_wake_ticks=8, memory=store, reflect=reflector,
+                      memory_in_report=memory_in_report)
     return run, log, store, reflector, backend
 
 
@@ -451,3 +453,36 @@ def test_a_day_with_no_skills_block_grows_none(tmp_path):
     run, _log, _store, _reflector, _backend = run_scripted(tmp_path, memory=False)
 
     assert "skills" not in run.meta
+
+
+# --- R-B's day-level half (PHASE3-IMPL §1.2) -------------------------------------------
+
+def test_the_switch_reaches_the_report_function_and_is_off_by_default(tmp_path):
+    """P3-A built `make_report_fn(memory=…, memory_in_report=…)` and left both unpassed.
+
+    A switch wired at one end only is a switch that measures nothing, and the way that
+    failure looks from outside is a `meta.json` that says memory was on and a day that
+    carried none. So the assertion is on the controller's own fields rather than on a
+    block a 40-tick script may or may not provoke: the store the report function was
+    built with is the store the day was given, and the flag is the flag it was passed.
+    """
+    run, _log, store, _r, _b = run_scripted(tmp_path)
+    assert run.meta["memory"]["in_report_enabled"] is False
+
+    run2, _log2, store2, _r2, _b2 = run_scripted(tmp_path / "on",
+                                                 memory_in_report=True)
+    assert run2.meta["memory"]["in_report_enabled"] is True
+    # `reached_messages` is the number §1.2's pass condition is `>= 8` over and check
+    # (o)'s floor is `< 3` under; it has to exist on both arms or neither is readable.
+    assert "reached_messages" in run2.meta["memory"]
+    assert store2.reached_messages >= 0 and store.reached_messages >= 0
+
+
+def test_a_day_with_no_memory_cannot_be_asked_to_carry_one(tmp_path):
+    """The flag on a `--memory none` day is not an error and not a block: `_carried_block`
+    returns early on `memory is None`, and B6's control arm has to stay byte for byte
+    Phase 1's day whatever flags the harness grew afterwards."""
+    run, _log, store, _r, _b = run_scripted(tmp_path, memory=False, reflect=False,
+                                            memory_in_report=True)
+    assert store is None
+    assert not (run.meta.get("memory") or {}).get("at_end")

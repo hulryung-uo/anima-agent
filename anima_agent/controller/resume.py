@@ -179,6 +179,18 @@ class ResumeState:
     # --- the intention (§3.3's last row: "this is the whole of B4") ---------------
     goal_current: str | None = None
     goal_sha: str | None = None
+    #: PHASE3-IMPL §1.1 (R-A), and the half of it P3-A left to F. `Goal.kind` is what
+    #: the MODEL declared at `set_goal` time, and §8.3's verdict is supposed to read the
+    #: declaration rather than re-derive one from the sentence. But the thread that
+    #: judges lives OUTSIDE the killed process (`run_b4.py::Killer`), and the only thing
+    #: it can read is this file — so a declaration that never made it into the snapshot
+    #: is a declaration the verdict cannot use, however faithfully the store recorded it.
+    #: `goal_kind_legacy` rides with it because a goal read out of a pre-§1.1 `goals.md`
+    #: has no declaration at all: its `kind` IS the derived reading, and using that as
+    #: "what the model declared" would quietly turn the repair into a no-op that looks
+    #: like a pass.
+    goal_kind: str | None = None
+    goal_kind_legacy: bool = False
     #: NOT restored (§3.3). Written so the `[restart]` message can say what was cut.
     activity: dict | None = None
 
@@ -283,6 +295,7 @@ def snapshot(controller: Any, *, reason: str = "tick", seg: int = 0,
     memory = getattr(controller, "memory", None)
 
     goal_text = _current_goal_text(memory)
+    goal_kind, goal_kind_legacy = _current_goal_kind(memory)
     return ResumeState(
         run_id=_run_id(controller),
         seg=seg,
@@ -324,6 +337,8 @@ def snapshot(controller: Any, *, reason: str = "tick", seg: int = 0,
         transcript_path=transcript_path,
         goal_current=goal_text,
         goal_sha=None if goal_text is None else _sha256(goal_text),
+        goal_kind=goal_kind,
+        goal_kind_legacy=goal_kind_legacy,
         activity=_activity(loop),
         **{**{"player_serial": _player_serial(loop)}, **_scene_keys(scene)},
     )
@@ -428,17 +443,36 @@ def _activity(loop: Any) -> dict | None:
             "since_tick": _int(getattr(activity, "since_tick", 0)) or None}
 
 
-def _current_goal_text(memory: Any) -> str | None:
-    """`goals.md::current`, through §11's contract method and nothing else."""
+def _current_goal_kind(memory: Any) -> tuple[str | None, bool]:
+    """`(Goal.kind, Goal.legacy)`, or `(None, False)`. Never raises (§1.1).
+
+    Two values rather than one because "no declaration" and "declared `other`" are
+    different facts and the verdict treats them differently: the first falls back to the
+    table, the second is a model that looked at the enum and chose the fall-through.
+    """
+    goal = _current_goal(memory)
+    if goal is None:
+        return None, False
+    kind = getattr(goal, "kind", None)
+    return (str(kind) if kind else None), bool(getattr(goal, "legacy", False))
+
+
+def _current_goal(memory: Any) -> Any:
+    """`goals.md::current` as the `Goal` object, through §11's contract method."""
     if memory is None:
         return None
     fn = getattr(memory, "current_goal", None)
     if not callable(fn):
         return None
     try:
-        goal = fn()
+        return fn()
     except Exception:  # noqa: BLE001 - a memory that throws must not stop a snapshot
         return None
+
+
+def _current_goal_text(memory: Any) -> str | None:
+    """`goals.md::current`, through §11's contract method and nothing else."""
+    goal = _current_goal(memory)
     if goal is None:
         return None
     return str(getattr(goal, "text", "") or "") or None

@@ -229,6 +229,7 @@ class DayController:
         resume_path: Any = None,
         snapshot_ticks: int = DAY_SNAPSHOT_TICKS,
         seg: int = 0,
+        memory_in_report: bool = False,
     ) -> None:
         self.loop = loop
         self.goal = goal
@@ -295,8 +296,18 @@ class DayController:
 
         #: Our own subscription. `wait_for_event` opens its own; nobody shares (C24).
         self.events: queue.Queue = loop.subscribe()
+        #: PHASE3-IMPL §1.2 (R-B), and the day's half of a switch whose other half is
+        #: `make_report_fn`'s. Off by default and turned on only by `--memory-in-report`:
+        #: an experiment change whose pre-registration is a commit of its own, and a
+        #: default of `True` would mean the change ran before the prediction was written.
+        #: The store is handed over here rather than read from `self.memory` inside the
+        #: report function because the report function is built once and the two must not
+        #: be able to disagree about which store they mean.
+        self.memory_in_report = bool(memory_in_report)
         self.report_fn = make_report_fn(loop, watchers=self.board,
-                                        day_fn=self.day_status)
+                                        day_fn=self.day_status,
+                                        memory=memory,
+                                        memory_in_report=self.memory_in_report)
 
         # --- the score, sampled every tick so a snapshot is never needed to ask -----
         self.banked = 0
@@ -1355,6 +1366,7 @@ def run(
     deeds: Any = None,
     reflect: Any = None,
     precheck: Any = None,
+    memory_in_report: bool = False,
 ) -> DayRun:
     """Stage a world, live a day in it, and write down what it cost (§2, §8.3).
 
@@ -1483,7 +1495,8 @@ def run(
         day_ticks=day_ticks, wall_s=scenario.wall_s,
         idle_wake_ticks=idle_wake_ticks, memory=memory, deeds=deeds, reflect=reflect,
         resume=resume, resume_path=log.path(resume_mod.RESUME_NAME),
-        snapshot_ticks=snapshot_ticks, seg=seg)
+        snapshot_ticks=snapshot_ticks, seg=seg,
+        memory_in_report=memory_in_report)
 
     if reflect is not None and getattr(reflect, "cost_fn", None) is None:
         # §12 R8. L3 runs on its own SDK client, so its bill never reaches this day's
@@ -1722,6 +1735,12 @@ def _close_reflection(controller, meta: dict, log: Any = None) -> None:
             block["carried_in_report"] = int(getattr(store, "carried_in_report", 0) or 0)
             block["goal_kind_disagreements"] = int(
                 getattr(store, "goal_kind_disagreements", 0) or 0)
+            # Which arm the day ran in. `reached_messages` alone cannot say whether a
+            # low number means R-B was off or R-B was on and never fired, and those are
+            # different findings — the first is Phase 2's day, the second is §1.2's
+            # first failure branch.
+            block["in_report_enabled"] = bool(
+                getattr(controller, "memory_in_report", False))
             deeds = getattr(controller, "deeds", None)
             if deeds is not None and hasattr(deeds, "stat"):
                 # PHASE3-IMPL §1.3. A surface call, like `store.stat()` above — what a

@@ -595,6 +595,12 @@ def main(argv: list[str] | None = None) -> int:
     mind.add_argument("--no-reflect", dest="reflect", action="store_false",
                       help="§2: run the day without L3. An experiment change — a day "
                            "with a memory and no reflection is not D1")
+    mind.add_argument("--memory-in-report", dest="memory_in_report",
+                      action="store_true",
+                      help="PHASE3-IMPL §1.2 (R-B): carry top-k behind the report of a "
+                           "tool call that ended badly, at most 8 a day and never the "
+                           "same set twice running. An experiment change, off by "
+                           "default, pre-registered in RUNS.md before any day ran")
     mind.add_argument("--skills", default="none", metavar="none|LIBRARY.json",
                       help="PHASE3-IMPL §5.3: expose the library's skills as tools. "
                            "'none' is Phase 2's day; a path (or 'library.json') opens "
@@ -716,6 +722,7 @@ def main(argv: list[str] | None = None) -> int:
                       resume=state, snapshot_ticks=args.snapshot_ticks,
                       seg=0 if state is None else int(state.seg) + 1,
                       memory=store, deeds=deeds, reflect=reflector,
+                      memory_in_report=bool(getattr(args, "memory_in_report", False)),
                       precheck=make_precheck(state, store, b1, Path(log.run_dir),
                                              expect_bridge=b1 is not None),
                       extra_meta=_restart_meta(args, state, b1))
