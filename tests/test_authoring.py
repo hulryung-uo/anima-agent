@@ -842,3 +842,48 @@ def test_a_stale_directory_is_still_cleaned(tmp_path):
         assert not (tree.path / "left-behind").exists()
     finally:
         tree.remove()
+
+
+def test_an_authored_skills_arguments_are_declared_the_same_way_the_hand_ones_are():
+    """§11 contract 1 gave `compile_skill(source, meta)` to P3-B and left the meta to
+    each caller. The two callers disagreed, and one of them was silently broken.
+
+    `tasks.hand_metas()` declares `SkillArg(name=a, type="serial")`; `TaskBrief.meta()`
+    declared `SkillArg(a)`, whose default is `integer`. So a hand-written
+    `hunt_one(serial)` received `'0x00003001'` and ran, and an authored `hunt_one(serial)`
+    received the same string and was rejected at the schema boundary before a line of it
+    executed. Stage 1 called it `stalled — the skill called no primitive at all`, 0/3,
+    and the repair loop spent its whole budget rewriting a body that was never wrong.
+
+    Two of the three registered tasks take a serial.
+    """
+    from anima_agent.skills import tasks as tasks_mod
+    from anima_agent.skills.author import TaskBrief
+
+    hand = tasks_mod.hand_metas()
+    for task in tasks_mod.TASKS:
+        authored = TaskBrief.from_task(task).meta("whatever the session wrote")
+        assert [a.name for a in authored.args] == [a.name for a in hand[task.name].args]
+        assert [a.type for a in authored.args] == [a.type for a in hand[task.name].args], (
+            f"{task.name}: an authored skill's arguments must be declared the way the "
+            f"hand-written one's are, or the two arms of B7 are not comparable")
+        # And the schemas the model's code is actually measured against must match.
+        assert [a.schema() for a in authored.args] == \
+               [a.schema() for a in hand[task.name].args]
+
+
+def test_a_serial_argument_accepts_the_string_the_world_uses():
+    """The concrete failure, not the abstract one: `'0x00003001'` has to get through.
+
+    Every serial this project passes anywhere is the hex string the report prints and
+    the catalogue advertises (`attack(serial: string, ...)`). A declaration that says
+    `integer` rejects every one of them.
+    """
+    import jsonschema
+
+    from anima_agent.skills import tasks as tasks_mod
+    from anima_agent.skills.author import TaskBrief
+
+    brief = TaskBrief.from_task(tasks_mod.by_name("hunt_one"))
+    schema = brief.meta("x").args[0].schema()
+    jsonschema.validate("0x00003001", schema)

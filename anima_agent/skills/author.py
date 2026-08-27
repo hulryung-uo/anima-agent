@@ -211,10 +211,33 @@ class TaskBrief:
             origin=task,
         )
 
+    #: What a task's declared arguments ARE. `skills/tasks.py::hand_metas` says
+    #: `SkillArg(name=a, type="serial")` for every one of them, and that is not a
+    #: coincidence: §4.1's tasks take things out of the world, and a thing in this
+    #: world is named by a serial. The catalogue the authoring session reads says the
+    #: same (`attack(serial: string, ...)`).
+    ARG_TYPE = "serial"
+
     def meta(self, description: str = "") -> SkillMeta:
-        """The declaration `check()` measures the source against (§2.3's shape checks)."""
+        """The declaration `check()` measures the source against (§2.3's shape checks).
+
+        **`ARG_TYPE` is here because the two callers of `compile_skill` disagreed and
+        one of them was silently broken.** §11 contract 1 gave `compile_skill(source,
+        meta)` to P3-B and left the meta to whoever called it; `hand_metas()` built
+        `SkillArg(name=a, type="serial")` and this built `SkillArg(a)`, whose default
+        is `integer` (`spec.py:52`). So a hand-written `hunt_one(serial)` was handed
+        `'0x00003001'` and ran, and an AUTHORED `hunt_one(serial)` was handed the same
+        string and rejected at the schema boundary — `Input validation error:
+        '0x00003001' is not of type 'integer'` — before one line of it executed.
+
+        Stage 1 reported it honestly and unhelpfully as `stalled — the skill called no
+        primitive at all`, three runs out of three, and the authoring loop then spent
+        its whole budget rewriting a body that was never the problem. Two of the three
+        tasks take a serial, so two thirds of the authored arm was unrunnable for a
+        reason that had nothing to do with the model or the DSL.
+        """
         return SkillMeta(name=self.name, description=description or self.one_line,
-                         args=tuple(SkillArg(a) for a in self.args))
+                         args=tuple(SkillArg(a, type=self.ARG_TYPE) for a in self.args))
 
 
 # =====================================================================================
