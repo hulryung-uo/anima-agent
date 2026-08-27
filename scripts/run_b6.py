@@ -71,6 +71,8 @@ def day_flags(args, *, memory: str, tag: str) -> list[str]:
         flags += ["--persona", args.persona]
     if args.cli_path:
         flags += ["--cli-path", args.cli_path]
+    if getattr(args, "memory_in_report", False):
+        flags += ["--memory-in-report"]
     return flags
 
 
@@ -140,6 +142,14 @@ def read(run_dir: Path) -> dict:
         # actually rendered, with what it carried. This is §2.5's question, and it is a
         # different one from the above — memory can arrive without being asked for.
         "memory_delivered": len(delivered),
+        # PHASE3-IMPL §1.2's first pass condition, and the one `classify.py` check (o)
+        # reads. `memory_delivered` above counts `memory.jsonl` rows; this is the
+        # harness's own count of MESSAGES a block reached, which is the number the
+        # registration is `>= 8` over. They should agree, and a pair where they do not
+        # is a plumbing finding rather than a result about memory.
+        "memory_reached_messages": int(memory.get("reached_messages") or 0),
+        "memory_carried_in_report": int(memory.get("carried_in_report") or 0),
+        "memory_in_report_enabled": bool(memory.get("in_report_enabled")),
         "memory_delivered_detail": [
             {"why": r.get("why"), "hits": r.get("hits"), "paths": r.get("hit_paths")}
             for r in delivered],
@@ -155,6 +165,46 @@ def band(before: int, after: int, mean: float) -> dict:
     return {"delta": delta,
             "delta_pct_of_b1_mean": round(100.0 * delta / mean, 1),
             "inside_band": abs(delta) <= NOISE_BAND * mean}
+
+
+#: PHASE3-IMPL §1.2. Not 3 — that is `classify.py` check (o)'s floor, below which a day
+#: is re-run rather than read. This is the pass line: B6 measured 2, and 8 is 4x it.
+RB_REACHED_MIN = 8
+
+
+def rb_verdict(d1: dict, d2: dict) -> dict:
+    """§1.2's two conditions, computed but NOT folded into §8.5's `passed`.
+
+    Two verdicts side by side rather than one, for the same reason §8.5's OR and the
+    noise band are two fields: they answer different questions and a reader who wants
+    one of them should not have to un-mix it from the other. Condition (1) is about the
+    PLUMBING — did memory reach the prompt at all — and it is the one B6 could not
+    answer, because B6 could not tell "memory did not help" from "memory was not there".
+    Condition (2) is §8.5's OR, unchanged and re-used rather than restated.
+    """
+    reached = int(d2.get("memory_reached_messages") or 0)
+    plumbing = reached >= RB_REACHED_MIN
+    effect = bool((d2["tool_calls"] <= d1["tool_calls"]
+                   or d2["banked"] >= d1["banked"])
+                  and d1["deaths"] == 0 and d2["deaths"] == 0)
+    if not plumbing:
+        branch = "plumbing"        # §1.2 branch 1: re-run, do not read
+    elif not effect:
+        branch = "reached_and_unused"   # §1.2 branch 2: THAT IS THE ANSWER
+    else:
+        branch = "reached_and_used"
+    return {
+        "enabled": bool(d1.get("memory_in_report_enabled")
+                        and d2.get("memory_in_report_enabled")),
+        "reached_messages": {"d1": int(d1.get("memory_reached_messages") or 0),
+                             "d2": reached, "min": RB_REACHED_MIN},
+        "carried_in_report": {"d1": int(d1.get("memory_carried_in_report") or 0),
+                              "d2": int(d2.get("memory_carried_in_report") or 0)},
+        "condition_1_plumbing": plumbing,
+        "condition_2_effect": effect,
+        "passed": bool(plumbing and effect),
+        "branch": branch,
+    }
 
 
 def verdict(d1: dict, d2: dict) -> dict:
@@ -206,11 +256,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="run D1 and stop, so the gate can be read before D2 is paid for")
     parser.add_argument("--d2-from", default=None, metavar="RUN_DIR",
                         help="skip D1 and read it from here (a resumed pair)")
+    parser.add_argument("--memory-in-report", action="store_true",
+                        help="PHASE3-IMPL §1.2 (R-B). BOTH days of the pair get it — "
+                             "the arm is the pair, not the day, and a D1 without it "
+                             "would differ from its D2 in two things")
+    parser.add_argument("--tag", default=None,
+                        help="what the two days are tagged; defaults to b6-p<pair>. "
+                             "R-B's pairs use rb-p<n> so no b6-* reader picks them up")
     args = parser.parse_args(argv)
 
     runs_root = Path(args.runs_root)
     runs_root.mkdir(parents=True, exist_ok=True)
-    tag = f"b6-p{args.pair}"
+    tag = args.tag or f"b6-p{args.pair}"
 
     if args.d2_from:
         d1_dir = Path(args.d2_from)
@@ -253,7 +310,8 @@ def main(argv: list[str] | None = None) -> int:
 
     out = {"benchmark": "B6", "pair": args.pair,
            "d1_run_dir": str(d1_dir), "d2_run_dir": str(d2_dir),
-           "d1": d1, "d2": d2, "verdict": verdict(d1, d2)}
+           "d1": d1, "d2": d2, "verdict": verdict(d1, d2),
+           "rb": rb_verdict(d1, d2)}
     _write(args, tag, out)
 
     v = out["verdict"]
@@ -271,6 +329,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  D2 memory   delivered into {d2['memory_delivered']} message(s): "
           f"{[ (x['why'], x['hits']) for x in d2['memory_delivered_detail'] ]}")
     print(f"  class       d1={d1['class']} d2={d2['class']}")
+    rb = out["rb"]
+    if rb["enabled"]:
+        print("\n=== R-B (PHASE3-IMPL §1.2) ===", flush=True)
+        print(f"  reached_messages  d1={rb['reached_messages']['d1']} "
+              f"d2={rb['reached_messages']['d2']} (needs >= {RB_REACHED_MIN})")
+        print(f"  of those, behind a report: d1={rb['carried_in_report']['d1']} "
+              f"d2={rb['carried_in_report']['d2']}")
+        print(f"  (1) plumbing {rb['condition_1_plumbing']}   "
+              f"(2) effect {rb['condition_2_effect']}   "
+              f"passed {rb['passed']}   branch {rb['branch']}")
     return 0 if v["passed"] else 1
 
 
