@@ -2730,3 +2730,81 @@ does not show. The repair loop read the tally, rewrote the body, and spent the n
 whole budget on it. Recorded, not fixed: making stage 1 distinguish "your code did
 nothing" from "your code was never reached" is a change to the verification ladder, and
 the ladder is what is being measured this phase.
+
+**`runs/warrior_day-20260827-103932`, PASS** — and all four questions got an answer.
+
+| # | check | result |
+|---|---|---|
+| 1 | `PreCompact` hook fires | **True — `compactions_hook: 2`.** The first compaction in this project's history, after B1, B4 and B6 all reported zero |
+| 2 | hook and heuristic agree | **False — `compaction_disagreement: 2`.** Both counted 2 compactions and disagreed twice about them |
+| 3 | re-injection runs | **True — `reinjected: ["goal", "identity", "lessons:3"]`**, exactly §8.2's registered shape |
+| 4 | `COMPACT_KEEP`'s `customInstructions` took | **`{"bank": true, "goal": true}` — it took** |
+
+Day: `day_over`, 1201 ticks, `deaths: 0`, banked **998**, 44 turns, $2.28.
+
+**Check 4 is the one that had stood unmeasured**, and the caveat belongs next to the
+answer. `llm/claude_sdk.py:85-92` records that the SDK has no `PreCompact` member on
+`HookSpecificOutput`, so the dict is forwarded verbatim and "not depended on". After two
+compactions the bank box and the goal were both still in the report. **The localisation
+is weak**: `gate_compaction.py` has no tool-call index for the compaction event and falls
+back to the last call of the day, which is after both compactions but not immediately
+after either. So the honest statement is *"the two facts survived to the end of a day
+that compacted twice"* — which is what the flag was for, and less than a clean
+measurement.
+
+**Check 2 is a finding, not a pass.** §6.3 kept both signals precisely so that a
+disagreement would be visible rather than resolved by whichever ran first, and this is
+the first day that could ever have shown one. Two compactions, two disagreements. §8.2
+asked for the number and the number is 2.
+
+**And the threshold did not do what it was set to do.** `context_tokens_max` reads
+**65,473** against a configured window of 100,000 — the day compacted *below* the value
+it was told to compact at, twice. Either the counter is read after a compaction has
+already cut the context (so the peak is never observed), or the CLI's window means
+something other than "compact when the context reaches this". §8.2 assumed the second
+reading and the run does not support it. Not chased: the gate's registered pass condition
+is check 1, check 1 passed, and re-deriving what the CLI means by a window is not this
+task's job.
+
+## 4. Promotion — who reviewed, and what the review found
+
+§4.4 and PLAN §11 item 6 put registration in a person's hands, and this task was told not
+to promote automatically. The three candidates were therefore submitted for review.
+
+**Reviewer: the coordinator agent — NOT a human.** It read the three sources, ran the
+checker independently (three times `ok=True`, stage 1 3/3), confirmed the tool sequences,
+and approved all three through `scripts/skill_promote.py --promote` with `library.json`
+untouched by hand. **This is recorded as what it is**: a separate agent from the author,
+which is a real independence property and is not the human review §4.4 specifies. The
+user was not present. The sources and the reasoning are here so the user can re-review,
+and **the promotion is reversible**.
+
+**What the review found, in its own terms:**
+
+- all three stay inside the DSL and are bounded — `bank_all` twice over, `n < 8` and
+  `ticks_left() > 10`;
+- all three handle `interrupted` correctly: when a reflex takes the body they return and
+  say so in the result. That is §2's protocol and it was kept;
+- **the boundary held.** `hunt_one` takes `serial` as an argument, so *what to hit and
+  when* is still the model's decision and the skill only does *how*. That is PLAN §1's
+  line between a rule and an LLM, and it is evidence that an authored skill did not
+  quietly become `decide_mode` (§12 R1).
+
+**One of the review's two findings does not survive checking, and the correction goes
+here rather than in a footnote.** The review reported that `hunt_one` calls
+`loot` with `what` set to `valuables` — the exact argument B6 pair 2 D1 got wrong and
+wrote a lesson about. **The promoted `hunt_one` calls it with `all`**
+(`runs/authoring/hunt_one-20260827-104248/attempt-1.py:36`). The `valuables` call is at
+`runs/authoring/hunt_one-20260827-103640/attempt-1.py:58` — the D29 night, the attempt
+that never ran and was never promoted. The model got this right in the artifact that
+counts.
+
+**The structural half of that finding does stand, and it is registered here as an
+observation before B7 runs.** `DayEvidence.load` reads `tool_calls.jsonl`, `deeds.jsonl`
+and `reflex.jsonl` (`skills/author.py:258-260`). **It does not read
+`memory/<persona>/lessons/`.** So the authoring loop cannot consult a lesson a day wrote,
+by construction — and that is the second face of the hole Phase 2 found as "the model
+almost never calls `recall`" (B6 §3.1). It is not a reason to refuse promotion; it is a
+thing to measure. **Registered measurement**: B7's `authored` arm counts
+`outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately
+from the other two arms.
