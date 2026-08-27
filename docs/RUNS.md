@@ -2483,3 +2483,115 @@ when even that did not happen.
   cost;
 - for B2-solo: reached or not reached, and what blocked;
 - every harness defect found, numbered on from D23.
+
+---
+
+# Phase 3 — the runs
+
+PHASE3-IMPL §7, §8, §11's P3-F row. Pre-registered in `55bc8aa` before the first of
+them, in the order the registration fixed: reflex gates → compaction gate → R-B pairs →
+authoring night → skill live gates → B7 → B2-solo.
+
+## 1. The three reflex gates (§8.1)
+
+### `gate_death` — `recover_death` ran, on the second attempt, and the first attempt is
+### a finding of its own
+
+**`runs/gate-death-20260827-102200`, PASS.** `[Kill` on the character at tick 171
+(`gm_commands.jsonl`, `phase: "gate"`), dead at 172, back at 183 — the world half held
+**4.6 seconds** after the command. `reflex_totals["recover_death"] = {"fired": 1,
+"ticks": 38}`.
+
+**The first firing of `recover_death` anywhere.** 96 runs before this one, mock included,
+and the reflex had never taken the body once.
+
+**And a second thing inside the first, which the release note is what caught.**
+
+```
+recovered 0 item(s); wielding 0x400202B6; 6/6 plate worn
+```
+
+The reflex ran the whole window and recovered **nothing — because there was nothing to
+recover.** On this shard a `[Kill` followed by the healer's resurrection returns the
+character wearing what it wore; the plate never entered the corpse. So the gate proves
+what it says it proves — the path executes, the ghost is walked to the healer, the
+release note is accurate — and it does **not** exercise the branch §1.2(c) says the
+reflex exists for: taking six plate pieces back out of a corpse and putting them on
+before `survive` gets a turn. That branch is still untested live, and this is written
+here rather than in a summary because §8.1 already said the gate buys half a debt and
+this is the half of the half.
+
+**What else fired in the same day, and one of it was not forced.** The gate day ran four
+reflexes: `reconnect` **1** (tick 136, `the bridge restarted (#1)` — **nobody forced
+that**), `stuck` 1, `recover_death` 1 (forced), `survive` 1 (tick 210, hp 11/150 after
+the resurrection, one bandage, hp 55/150). The unforced `reconnect` is worth more than
+the gate that was about to force one: it is the natural-occurrence evidence §8.1 said a
+gate could not buy.
+
+**Cost and shape**: 337 ticks, 149 s of day, $0.55, `deaths: 1` — which is the gate's own
+kill and is why a gate counts toward no pass line.
+
+**Harness defect D24 — the first attempt lost the GM login.**
+`runs/gate-death-20260827-102002` (deleted; the failure is recorded here) staged the
+player bridge successfully and then `gm_bridge.log` read `login failed: connection closed
+by server`, surfacing as `staging_error: IpcTransportError: bridge closed the connection
+(EOF)` and `stop: "fixture_failed"`. The same login by hand two minutes later succeeded
+twice in a row, and the retry staged cleanly. `staging/warrior.py:451` already throttles
+15 s between the player login and the GM login (`GM_RELOGIN_COOLDOWN_S`), so the
+throttle is not missing — the rejection is the shard's and it is transient. What is
+missing is a **retry**: one transient login refusal costs a whole staged run, and the
+gate reported `the gate never armed` for a reason that has nothing to do with the reflex
+it was testing. Recorded, not fixed — fixing staging in the middle of the benchmark it
+stages is the thing B4's own amendment refused to do twice.
+
+### `gate_cure` — `cure` ran, cleanly, and the failure counter stayed at zero
+
+**`runs/gate-cure-20260827-102534`, PASS.** `[Set Poison 1` at tick 172 (`phase:
+"gate"`), `cure` took the body at 173 with `poisoned — hp 150/150, 100 bandages`,
+bandaged, and released at tick 200 with the poison gone — **11.3 seconds** from the
+command. `reflex_totals["cure"] = {"fired": 1, "ticks": 27}`, and the reflex's own state
+at the end reads `{"curing": false, "cooldown": 0, "phase": "idle", "failures": 0}`.
+
+**`failures: 0` is the number worth looking at.** anima2's defect was that a failed cure
+set a 30-tick cooldown which then blocked ordinary wound bandaging, and splitting `cure`
+from `survive` is this project's answer to it. One clean cure does not prove the split
+was necessary — but the cooldown path being at zero means the release came from the
+poison actually going away and not from the reflex giving up, and those two exits are
+indistinguishable in `fired`.
+
+**Level 1 rather than Deadly, and that was a design choice with a reason** (`gate_cure.py`):
+a poison that killed the character would have measured `recover_death` — which is the
+gate next door, and having two gates measure the same reflex is how a suite ends up
+believing it covers three things.
+
+Day: 334 ticks, 179 s, $0.52, `deaths: 0`.
+
+### `gate_reconnect` — and a result that arrived before the gate did
+
+`reconnect` fired **live and unforced in both of the two gate days above** — tick 136 in
+`gate-death`, tick 142 in `gate-cure`, both reading `the bridge restarted (#1)`, both
+settling clean two ticks later, and in `gate-death` the restart landed inside a `walk_to`
+which came back `interrupted: reconnect took the body — the bridge restarted (#1)`.
+
+That is the thing §8.1 said a gate **could not** buy: natural-occurrence evidence. It
+arrived by accident, and the accident is itself the next finding.
+
+**Harness defect D25 — the two gate days are the only runs in this repository with a
+bridge restart.** Every `warrior_day-*` run ever recorded here reports no
+`bridge_restarts` at all; both gate days report exactly one, at ticks 136 and 142 — 57
+and 60 seconds in. `bridge.log` shows a second `connecting to …` line in both, so the
+bridge process genuinely died and `ResilientIpcBody` genuinely respawned it. Two runs is
+not a cause, and the candidates are not equally likely:
+
+- **the gate harness** — the forcing thread polls `BodyLoop.snapshot()` four times a
+  second from tick 0. That call takes `SensedBody._lock` and copies cached state; it
+  does **not** touch the bridge (`body/sensed.py:285-308`), so the module docstring's
+  claim survives inspection. Lock contention can slow a loop; it does not close a socket;
+- **the environment** — a `play` client (`foundrygm`) has held a session on this shard
+  since 25 Aug and is burning 8.5% CPU, and the same shard refused a GM login outright
+  forty minutes earlier (D24).
+
+**This is left as an open question with a free experiment attached**: B7's nine days run
+through `scripts/run_day.py` with no forcer at all. If they restart too, it is the
+environment; if they do not, it is this harness. Written down now so that the answer is
+read off the runs rather than argued afterwards.
