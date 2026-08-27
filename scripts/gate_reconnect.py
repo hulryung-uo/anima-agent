@@ -68,23 +68,47 @@ def settled(snap) -> bool:
     return holding is None
 
 
-def _bridge_pid(run_dir: Path) -> int:
-    """The agent bridge's pid, off the file staging already wrote.
+def _bridge_pid(loop, run_dir: Path) -> int:
+    """The bridge's pid, taken off the LIVE body — never off `pids.json` (D26).
 
-    Read at force time rather than at arm time: `ResilientIpcBody` may legitimately have
-    respawned before the gate fires, and a pid cached at tick 0 would then name a dead
-    process — the gate would report "killed" having killed nothing, and the predicate
-    would never hold for a reason that is about this script.
+    The first version of this function read the file, on the reasoning that
+    `ResilientIpcBody` may have respawned since arm time and a cached pid would name a
+    dead process. That reasoning was right and the fix was wrong: **the file is the
+    cache.** `write_pids` is called by staging (`staging/warrior.py:450`) and by nothing
+    on the restart path, so after any respawn `pids.json` still names the pid staging
+    saw. The gate proved it on its first live attempt — it read 95719, the process had
+    been dead since the spontaneous restart at tick 151, and `os.kill` raised
+    `ProcessLookupError` into a gate that then reported, accurately, that it had failed
+    to force anything.
+
+    `ResilientIpcBody.current_pid` is a property that reads `self._inner._proc.pid`, so
+    it is the pid of the bridge that exists NOW by construction. `_pid_of` in
+    `staging/warrior.py` already tries it first, for the same reason.
+
+    The GM check stays: the two bridges are two processes and killing the wrong one
+    would take the prey watcher and the second verdict with it while this script
+    reported a clean bridge kill.
     """
-    data = json.loads(pids_path(run_dir).read_text(encoding="utf-8"))
-    pid = int(data.get("bridge_pid") or 0)
-    gm_pid = int(data.get("gm_pid") or 0)
+    body = getattr(getattr(loop, "sensed", None), "body", None)
+    pid = 0
+    for getter in (lambda o: o.current_pid, lambda o: o._inner._proc.pid,  # noqa: SLF001
+                   lambda o: o._proc.pid):                                 # noqa: SLF001
+        try:
+            pid = int(getter(body) or 0)
+        except Exception:  # noqa: BLE001 - each shape is tried, none is required
+            continue
+        if pid:
+            break
     if not pid:
-        raise RuntimeError(f"no bridge_pid in {pids_path(run_dir)}")
-    if pid == gm_pid:
-        # Would kill the GM session instead, and the day would lose its prey watcher and
-        # its second verdict while this script reported a bridge kill.
-        raise RuntimeError("bridge_pid and gm_pid are the same process; refusing to kill")
+        raise RuntimeError(f"no live bridge pid on {type(body).__name__}")
+    gm_pid = 0
+    try:
+        gm_pid = int(json.loads(pids_path(run_dir).read_text(encoding="utf-8"))
+                     .get("gm_pid") or 0)
+    except Exception:  # noqa: BLE001 - the GM check is a guard, not a requirement
+        gm_pid = 0
+    if pid and pid == gm_pid:
+        raise RuntimeError("the live bridge pid is the GM's; refusing to kill")
     return pid
 
 
@@ -95,7 +119,7 @@ def make_forcer(loop, keeper, meta) -> Forcer:
     def force() -> bool:
         sensed = getattr(loop, "sensed", None)
         before["restarts"] = int(getattr(sensed, "restart_count", 0) or 0)
-        pid = _bridge_pid(run_dir)
+        pid = _bridge_pid(loop, run_dir)
         before["pid"] = pid
         os.kill(pid, signal.SIGKILL)
         return True

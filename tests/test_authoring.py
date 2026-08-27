@@ -733,3 +733,112 @@ def test_one_real_authoring_session_writes_only_inside_its_worktree(tmp_path):
             "prose after all")
     finally:
         tree.remove()
+
+
+# --- the seam between the brief and P3-D's Task (found live, P3-F) ---------------------
+
+def test_a_registered_task_name_carries_its_task_into_the_brief():
+    """Without `origin`, stage 1 has no world and the candidate cannot be promoted.
+
+    The first live authoring session of this project wrote a valid `gear_up` — the AST
+    checker passed it and the worktree path gate correctly denied a `Bash` write outside
+    the tree — and then stage 1 reported `no Task was attached to this brief`. §4.4
+    makes an unverified candidate unpromotable, so a night could produce nothing
+    promotable for a reason that is about neither the model nor the DSL.
+    """
+    import sys
+    import types as _types
+    from pathlib import Path as _Path
+
+    sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "scripts"))
+    import author_skill
+
+    from anima_agent.skills import tasks as tasks_mod
+
+    def ns(task, **kw):
+        base = {"one_line": None, "args": "", "kind": "compress",
+                "evidence": None, "notes": ""}
+        base.update(kw)
+        return _types.SimpleNamespace(task=task, **base)
+
+    for registered in tasks_mod.TASKS:
+        brief = author_skill._brief(ns(registered.name))
+        assert brief.origin is registered, f"{registered.name} lost its Task"
+        assert hasattr(brief.origin, "succeeded"), "stage 1 needs the predicate"
+        assert brief.args == registered.arg_names
+        assert brief.one_line == registered.one_line
+
+    # `hunt_one(serial)` is the one that would break silently: its argument comes from
+    # `arg_names`, and a brief built from the flags alone would declare a nullary skill
+    # whose source takes one argument — a shape rejection, blamed on the model.
+    assert author_skill._brief(ns("hunt_one")).args == ("serial",)
+
+
+def test_a_one_off_task_still_works_and_the_flags_still_win():
+    """A name that is not registered is the ordinary case, not an error."""
+    import sys
+    import types as _types
+    from pathlib import Path as _Path
+
+    sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "scripts"))
+    import author_skill
+
+    ns = _types.SimpleNamespace(task="not_a_registered_task", one_line=None, args="a,b",
+                                kind="repair", evidence=None, notes="")
+    brief = author_skill._brief(ns)
+    assert brief.origin is None
+    assert brief.args == ("a", "b")
+    assert brief.kind == "repair"
+
+    # And an explicit flag beats the registered task's own field, so a second attempt at
+    # a task can be given a different sentence without editing `tasks.py`.
+    ns2 = _types.SimpleNamespace(task="gear_up", one_line="say it differently", args="",
+                                 kind="compress", evidence=None, notes="")
+    assert author_skill._brief(ns2).one_line == "say it differently"
+    assert author_skill._brief(ns2).origin is not None
+
+
+def test_a_worktree_git_still_owns_is_never_deleted(tmp_path):
+    """D27: two sessions for one task, and the second deleted the first's tree.
+
+    The path is derived from the task name alone, so a second session computes the same
+    path, finds it on disk, and — before this — `rmtree`'d it. The first session's next
+    iteration died with `Working directory does not exist` and its night ended there.
+
+    The rmtree is kept for a genuinely stale tree, because an interrupted session leaves
+    one and a leftover directory would then fail every future run. What it must not do
+    is remove a tree git still lists.
+    """
+    from anima_agent.skills.author import Worktree
+
+    first = Worktree.create("collide", root=tmp_path)
+    try:
+        marker = first.path / "PROOF"
+        marker.write_text("the first session's work")
+
+        second = Worktree.create("collide", root=tmp_path)
+        try:
+            assert second.path != first.path, "the second session took the first's path"
+            assert marker.exists(), "the first session's worktree was deleted"
+            assert first.path.exists()
+        finally:
+            second.remove()
+    finally:
+        first.remove()
+    assert not first.path.exists()
+
+
+def test_a_stale_directory_is_still_cleaned(tmp_path):
+    """The other half: a directory git does NOT list is stale and is cleared."""
+    from anima_agent.skills.author import Worktree
+
+    stale = tmp_path / "anima-skill-stale-0"
+    stale.mkdir(parents=True)
+    (stale / "left-behind").write_text("from an interrupted session")
+
+    tree = Worktree.create("stale", root=tmp_path)
+    try:
+        assert tree.path == stale.resolve(), "a stale path should be reused, not skipped"
+        assert not (tree.path / "left-behind").exists()
+    finally:
+        tree.remove()

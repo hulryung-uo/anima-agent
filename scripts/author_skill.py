@@ -28,6 +28,7 @@ authoring agent is about to be told without paying for it.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -51,6 +52,51 @@ from anima_agent.skills.author import (  # noqa: E402
     should_retire,
     verdicts,
 )
+
+
+def _brief(args) -> TaskBrief:
+    """The brief, with P3-D's `Task` attached whenever the name names one.
+
+    **This is the seam P3-C and P3-D each left to the other, and the first live
+    authoring session found it.** That session wrote a valid `gear_up` — the AST checker
+    passed it, the path gate correctly denied a `Bash` write outside the worktree — and
+    then stage 1 reported `no Task was attached to this brief, so stage 1 has no world
+    to run and no predicate to ask`. A candidate that cannot reach stage 1 comes back
+    `verified=False`, and §4.4 makes an unverified candidate unpromotable, so the whole
+    night would have produced nothing promotable for a reason that is about neither the
+    model nor the DSL.
+
+    `TaskBrief.from_task` was written for exactly this and nothing called it. So: when
+    `--task` names one of `skills/tasks.py`'s registered tasks the brief is built from
+    it and carries `origin`, and the flags then override only what was actually passed —
+    a one-off task with a name of its own still behaves as it did.
+    """
+    registered = None
+    try:
+        from anima_agent.skills import tasks as tasks_mod
+        registered = tasks_mod.by_name(args.task)
+    except Exception:  # noqa: BLE001 - an unregistered name is the ordinary case
+        registered = None
+
+    explicit_args = tuple(a.strip() for a in (args.args or "").split(",") if a.strip())
+    if registered is None:
+        return TaskBrief(
+            name=args.task,
+            one_line=args.one_line or f"write the skill `{args.task}`",
+            args=explicit_args,
+            kind=args.kind,
+            evidence_run=args.evidence,
+            notes=args.notes,
+        )
+    brief = TaskBrief.from_task(registered)
+    return dataclasses.replace(
+        brief,
+        one_line=args.one_line or brief.one_line,
+        args=explicit_args or brief.args,
+        kind=args.kind or brief.kind,
+        evidence_run=args.evidence or brief.evidence_run,
+        notes=args.notes or brief.notes,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,14 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.task:
         ap.error("--task is required (or --history)")
 
-    task = TaskBrief(
-        name=args.task,
-        one_line=args.one_line or f"write the skill `{args.task}`",
-        args=tuple(a.strip() for a in args.args.split(",") if a.strip()),
-        kind=args.kind,
-        evidence_run=args.evidence,
-        notes=args.notes,
-    )
+    task = _brief(args)
     evidence = DayEvidence.load(args.evidence, deeds_dir=args.deeds)
     if args.evidence and evidence.empty:
         print(f"note: {args.evidence} has none of tool_calls.jsonl / deeds.jsonl / "

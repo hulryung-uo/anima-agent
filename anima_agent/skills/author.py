@@ -814,13 +814,31 @@ class Worktree:
         repo_path = Path(repo or _repo_root()).resolve()
         base = Path(root or WORKTREE_ROOT)
         base.mkdir(parents=True, exist_ok=True)
-        path = base / f"anima-skill-{name}-{index}"
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
-        subprocess.run(
-            ["git", "worktree", "add", "--detach", str(path), ref],
-            cwd=repo_path, check=True, capture_output=True, text=True)
-        return cls(path=path.resolve(), repo=repo_path, created=True)
+        registered = _registered_worktrees(repo_path)
+        # D27, found by running two authoring sessions for the same task at once. The
+        # path is derived from the task name alone, so the second session computed the
+        # same path, found it on disk, and `shutil.rmtree`'d it — **deleting the first
+        # session's live worktree out from under it.** The first session's next
+        # iteration died with `Working directory does not exist` and its night was over.
+        #
+        # The rmtree is still right for a STALE tree (an interrupted session leaves
+        # one, and a leftover directory would fail every future run). What it must never
+        # do is remove a tree git still has registered, because that is a tree something
+        # is using. So: registered paths are skipped, not cleaned, and the index walks
+        # on until it finds one that is free.
+        for probe in range(index, index + 8):
+            path = base / f"anima-skill-{name}-{probe}"
+            if str(path.resolve()) in registered:
+                continue
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+            subprocess.run(
+                ["git", "worktree", "add", "--detach", str(path), ref],
+                cwd=repo_path, check=True, capture_output=True, text=True)
+            return cls(path=path.resolve(), repo=repo_path, created=True)
+        raise RuntimeError(
+            f"every worktree path for {name!r} from index {index} is already registered "
+            f"to a live session; refusing to delete one that is in use (D27)")
 
     def diff(self) -> str:
         out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
@@ -847,6 +865,23 @@ class Worktree:
 
     def __exit__(self, *exc: Any) -> None:
         self.remove()
+
+
+def _registered_worktrees(repo: Path) -> set[str]:
+    """Resolved paths `git` currently lists as worktrees of this repo. Never raises."""
+    try:
+        out = subprocess.run(["git", "worktree", "list", "--porcelain"],
+                             cwd=repo, capture_output=True, text=True, check=True)
+    except Exception:  # noqa: BLE001 - a repo without worktree support is not an error
+        return set()
+    found = set()
+    for line in out.stdout.splitlines():
+        if line.startswith("worktree "):
+            try:
+                found.add(str(Path(line[len("worktree "):].strip()).resolve()))
+            except Exception:  # noqa: BLE001
+                continue
+    return found
 
 
 def _repo_root() -> Path:
