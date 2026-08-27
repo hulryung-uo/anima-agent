@@ -2935,3 +2935,19 @@ evidence the search ever happened, and they are in a different file from the cou
 reads zero. B6 measured `memory_reached_messages == 2` and could not tell "memory did not
 help" from "memory was not there"; R-B was built to answer that and hit the same wall one
 layer down.
+
+**Check (o) fired, mechanically, on the day it was written for.** `scripts/classify.py
+runs/warrior_day-20260827-104938`:
+
+```
+warrior_day-20260827-104938: 63 calls, turns=65, stop=day_over, verdict=PASS
+  -> harness [d,o]
+  (o) memory reached 0 message(s) all day (0 of them behind a report) — under §1.2's
+      floor of 3. This is plumbing: re-run the day rather than read it as a result
+      about memory
+1/1 classified as HARNESS
+```
+
+The classifier P3-A added for R-B's first failure branch caught R-B's first failure, on
+the first day it ran, without a human reading anything. That is worth recording next to
+the defect: the measurement of the repair worked even though the repair did not.
