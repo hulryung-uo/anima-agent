@@ -2673,3 +2673,60 @@ what it is.
 that names neither the flag nor the range (`Check stderr output for details`), and
 `run_day.py` accepts any string for it. A day that dies at tick 53 for a typo'd flag
 looks, in `meta.json`, almost exactly like a day that died of a shard fault.
+
+## 3. The authoring night (§3, and B8's first half)
+
+**Three tasks, three candidates, one iteration each.** Every one passed the AST check on
+its first attempt and passed stage 1 3/3 against `MockBody`.
+
+| skill | iterations | AST | stage 1 | cost | wall | path-gate denials |
+|---|---|---|---|---|---|---|
+| `gear_up` | 1 | ok | **3/3** — "7 primitives, and the world says so" | $0.32 | 66 s | 1 |
+| `hunt_one` | 1 | ok | **3/3** — 3 primitives | $0.24 | 66 s | 1 |
+| `bank_all` | 1 | ok | **3/3** | $0.61 | 92 s | 2 |
+| | | | | **$1.17** | | |
+
+**The path gate fired on every session and it was always `Bash`.** Each denial is a shell
+redirect or a listing reaching outside the worktree, e.g. `[bash-write] '/dev/null' is
+outside the worktree — this session writes only inside
+/private/tmp/anima-skill-gear_up-0`. That is the correction commit `7ff6292` made
+concrete: the model reaches for `Bash`, and a gate with no `Bash` rule would have let
+every one of these through.
+
+**§7.3's registered prediction is falsified, and the way it was falsified is the finding.**
+
+The registration said: *"`gear_up` passes and `hunt_one` fails on the first attempt"*,
+because `gear_up` is the same seven steps on all 14 days with no decision in it, while
+`hunt_one` branches on whether `attack` came back `killed` / `blocked` / `interrupted`.
+
+`hunt_one` **did** fail on its first night — `0/3`, `stalled — the skill called no
+primitive at all`, three runs out of three, then $2.08 of repair against the budget cap
+and `failed(budget)`. And the reason had nothing to do with branching, or with the model,
+or with the DSL: **the skill's declared argument type was wrong** (D29, below). The same
+source passes 3/3 the moment the declaration is corrected, and a fresh session on the
+fixed harness produced a verified `hunt_one` in one iteration for $0.24 — a body that
+branches on `killed`, on `blocked` (waits two seconds and swings again), and on anything
+else (checks `nearby()` and gives up if the target is gone), which is precisely the
+structure the prediction called hard.
+
+So: the prediction's *outcome* looked right for one night and its *reason* was never
+tested. Recording it as a hit would have been the most flattering error available.
+
+**Harness defect D29 — an authored skill's arguments were declared `integer`.**
+`skills/tasks.py::hand_metas()` builds `SkillArg(name=a, type="serial")`;
+`author.py::TaskBrief.meta()` built `SkillArg(a)`, whose default is `integer`
+(`spec.py:52`). §11 contract 1 gave `compile_skill(source, meta)` to P3-B and left the
+meta to each caller, and the two callers built it differently with nothing comparing
+them. A **hand-written** `hunt_one(serial)` therefore received `'0x00003001'` and ran; an
+**authored** `hunt_one(serial)` received the same string and was rejected at the schema
+boundary — `Input validation error: '0x00003001' is not of type 'integer'` — before one
+line of it executed. Two of the three registered tasks take a serial, so this was two
+thirds of B7's authored arm, and the two arms of B7 were not comparable at all.
+
+**D30 — a skill that cannot be called reports as a skill that does nothing.** Stage 1's
+sentence for it is `stalled — the skill called no primitive at all`, which is true and
+points at the body. The rejection is visible only in `result_text`, which the tally line
+does not show. The repair loop read the tally, rewrote the body, and spent the night's
+whole budget on it. Recorded, not fixed: making stage 1 distinguish "your code did
+nothing" from "your code was never reached" is a change to the verification ladder, and
+the ladder is what is being measured this phase.
