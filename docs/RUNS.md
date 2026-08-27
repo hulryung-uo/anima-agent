@@ -3174,6 +3174,6 @@ calendar day after promotion (§7 above). This is the state they start from.
 | **B7's predicted outcome, registered now** | **fail.** §12 R11: without `hunt_one` the ceiling arm's saving is ≈ −14 turns ≈ −29%, inside the ±34% band and under the −34% threshold. The `authored` arm does have `hunt_one`, so the two arms are no longer the same three tasks — **that asymmetry is itself a result and must be stated in B7's reading, not averaged away** |
 | **baseline** | 14 days, mean **48.36** turns, threshold `0.66 x` = **31.92** (`scripts/run_b7.py` recomputes both from `runs/`) |
 | **driver** | `scripts/run_b7.py --arm {none,hand,authored} --days 3`, then `--read` to judge |
-| **live-day budget** | ≈ **6.6 of 22** used. B7 needs 9, leaving ≈ 6 spare |
+| **live-day budget** | **4.33 of 22** used (day cost $11.55, plus $8.77 of authoring). B7 needs 9, leaving ≈ 8.7 spare |
 | **open question with a free experiment attached** | D25 — the bridge restarted once in each of the four gate days, at ticks 136/142/151/145, and in no other run in this repository. B7's nine days run through `run_day.py` with no forcer: **collect the tick of every restart and publish the distribution.** If they restart, the gate harness is exonerated and the environment is the cause |
 | **registered measurement carried forward** | the `authored` arm counts `outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately from the other arms (§4's structural finding) |
