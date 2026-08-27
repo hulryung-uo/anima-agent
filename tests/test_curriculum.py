@@ -249,12 +249,21 @@ def test_the_curriculum_picks_equip_x7_first_out_of_the_real_fourteen_days():
     §0.2 counted it by hand: 755 tool calls over fourteen live days, 85.8% of them five
     verbs, and `equip` **exactly seven on every one of the fourteen** with no decision in
     the arguments at all. This asserts the algorithm reaches the same answer without
-    being told it — and that the days it reads are the fourteen the table counted, which
-    `b1_passed` selects on its own.
+    being told it.
+
+    **What this test asserts, and what it deliberately stopped asserting (D33).** It was
+    written as `len(passed) == 14`, which is a census of `runs/` and not a claim about
+    the curriculum: it failed the moment P3-F ran a fifteenth passing day, having caught
+    nothing. The completion condition §11 actually names is *"the curriculum picks
+    `equip×7` first out of the real days"*, and that is what is checked now — together
+    with a floor of fourteen, so a tree that lost its history still skips rather than
+    passing vacuously. `days` and `saving` are read off the top candidate and asserted
+    against each other rather than against a constant, because both grow by construction
+    every time another clean day is run.
     """
     days = curriculum_mod.read_days(REAL_DAYS)
     passed = [d for d in days if d.passed]
-    assert len(passed) == 14
+    assert len(passed) >= 14
 
     ranked = curriculum_mod.propose(days, rejects_path=RUNS / "no-such-rejects.json")
     top = ranked[0]
@@ -262,8 +271,11 @@ def test_the_curriculum_picks_equip_x7_first_out_of_the_real_fourteen_days():
     assert top.label == "equip×7"
     assert top.block == ("equip",) * 7
     assert top.branch == "compress"
-    assert top.days == 13         # thirteen of the fourteen run it as one unbroken block
-    assert top.saving == 78       # (7 − 1) × 13
+    # Thirteen of the original fourteen ran it as one unbroken block, and every clean day
+    # since has too — so the floor is 13 and the arithmetic is what is pinned.
+    assert top.days >= 13
+    assert top.days <= len(passed)
+    assert top.saving == (7 - 1) * top.days
 
     # The other two blocks §0.2's n-gram table names are on the list too, below it.
     names = [c.name for c in ranked]
