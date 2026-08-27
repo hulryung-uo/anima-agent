@@ -2968,3 +2968,20 @@ smaller**: it carries exactly one line where `WAKE_K = 2` intends two, which mea
 `[you wrote]` block this project has ever shown at a wake — B6's included — was half of
 what it was designed to be. That is not a new failure; it is the same arithmetic, and B6
 was read without anybody knowing it.
+
+**Harness defect D32 — B7's two skill arms cannot both be packaged today.** B7 needs a
+`hand` `gear_up` and an `authored` `gear_up` to exist at once, and §5.4 already provides
+the shape for it: `skill_dir(name, version)` puts v1 at `generated/<name>/` and v2 at
+`generated/<name>/v2/`, and `Entry.path(root)` resolves each row to its own version, so
+**exposure of two versions works.** Two things stop the packaging:
+
+- `scripts/skill_promote.py::waiting()` iterates `GENERATED.iterdir()` and **does not
+  descend into `v2/`** (`:135`), so a v2 candidate is invisible to `--promote` — only v1
+  can ever be registered;
+- `run_day.py::condition_skills` calls `Library.read(path)` with no `root`, so two
+  library files cannot point at two different `generated/` trees.
+
+Both are one line. Neither is changed here: they are P3-D's and P3-E's surface, this is
+the end of the run that found them, and the fix belongs to whoever registers it. **What
+is promoted today is the authored set at v1**, which is what §4.4's ladder and B8 are
+about; the `hand` arm is packaged by the follow-up task that runs B7.
