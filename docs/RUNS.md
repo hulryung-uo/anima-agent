@@ -2951,3 +2951,20 @@ warrior_day-20260827-104938: 63 calls, turns=65, stop=day_over, verdict=PASS
 The classifier P3-A added for R-B's first failure branch caught R-B's first failure, on
 the first day it ran, without a human reading anything. That is worth recording next to
 the defect: the measurement of the repair worked even though the repair did not.
+
+**The number the next registration needs, measured rather than guessed.** Every rendered
+line the keyword index returns, across all 14 persona directories in this repository
+(n=22):
+
+```
+min 127   median 226   p90 245   max 252
+budget 200: 2/22 single lines fit
+budget 400: 22/22 single lines fit   (one line — not two)
+```
+
+So `REPORT_MAX_CHARS` must be **≥ 253** to carry one line reliably and **≥ 506** to carry
+the `k=2` §1.2 specifies. **And `WAKE_MAX_CHARS = 400` has the same defect one size
+smaller**: it carries exactly one line where `WAKE_K = 2` intends two, which means every
+`[you wrote]` block this project has ever shown at a wake — B6's included — was half of
+what it was designed to be. That is not a new failure; it is the same arithmetic, and B6
+was read without anybody knowing it.
