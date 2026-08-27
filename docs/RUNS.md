@@ -2808,3 +2808,27 @@ almost never calls `recall`" (B6 §3.1). It is not a reason to refuse promotion;
 thing to measure. **Registered measurement**: B7's `authored` arm counts
 `outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately
 from the other two arms.
+
+## 5. B2-solo — two of the three prerequisites exist, and the missing one is live staging
+
+§7.4 registered this as an attempt with no pass condition, and registered in advance what
+to write if a prerequisite was missing: *"not attempted, because X"*, and that this is a
+complete result. It named three prerequisites. They were checked before anything was run:
+
+| prerequisite | state |
+|---|---|
+| `gump_reply` (P3-B) | **exists** — `tools/v3.py:93-170`, and `tests/test_gump_reply.py` has 12 cases |
+| `MockBody` mining / smelting / crafting (P3-B) | **exists** — `anima2/mock_ext.py:697-760`, with anima2's own measured constants: `ORE_GRAPHIC 0x19B9`, `DAGGER_INGOT_COST 3`, buttons 22/16/21 |
+| Minoc staging (`stage_miner`) | **does not exist.** `anima_agent/staging/` holds `warrior.py` and `shard.py` and nothing else; `GmControl.setup_miner` (`anima2/control.py:366`) is the vendored GM primitive, not a staged pocket |
+
+**So B2-solo was not attempted live, and the reason is Minoc staging.** That is §7.4's
+registered sentence and it is being used as registered rather than argued around.
+
+**More than "not attempted", though, and the difference is worth the two lines.** The
+chain B2-solo is *for* — dig ore, smelt it, craft a dagger through a menu — **runs
+offline today**, and `tests/test_gump_reply.py::test_the_mock_chain_needs_no_new_tool
+_beyond_it` is the proof: it mines, smelts and makes a dagger, and asserts that the only
+verbs used are `use`, `target` and `gump_reply` — two of which are the PoC's. §0.3's
+claim was that B2 is "a one-line hole" rather than an impossibility, and that claim is
+now tested. What is missing is a pocket on the shard to run it in, which is a staging
+module and not a capability.
