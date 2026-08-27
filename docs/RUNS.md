@@ -2595,3 +2595,46 @@ not a cause, and the candidates are not equally likely:
 through `scripts/run_day.py` with no forcer at all. If they restart too, it is the
 environment; if they do not, it is this harness. Written down now so that the answer is
 read off the runs rather than argued afterwards.
+
+**`runs/gate-reconnect-20260827-103316`, PASS** — on the second attempt, and the first
+attempt found a defect that had nothing to do with the reflex.
+
+`SIGKILL` to the bridge process at tick 170; `ResilientIpcBody` respawned it and
+`reconnect` took the body at tick 171 reading `the bridge restarted (#2)`, settling clean
+at 173. **1.28 seconds** from the kill. `reflex_totals["reconnect"] = {"fired": 2}` — one
+spontaneous at tick 145 and one forced at 171, in the same day.
+
+**This is what B4 could not do.** B4 killed our own process five times and learned a
+great deal about restarts; it could learn nothing about this reflex, because a reflex
+needs a process to run in.
+
+**Harness defect D26 — `pids.json` names a dead bridge after any restart.** The first
+attempt (`runs/gate-reconnect-20260827-102938`) read `bridge_pid: 95719` out of the file,
+`os.kill` raised `ProcessLookupError`, and the gate reported — accurately —
+`forced_ok: false` with the error. The pid had been dead since that day's own spontaneous
+restart at tick 151. `write_pids` is called by staging (`staging/warrior.py:450`) and by
+**nothing on the respawn path**, so the file that exists to let a supervisor find and
+clean up the bridge goes stale the first time `ResilientIpcBody` does its job. The gate
+now reads the pid off the live body (`ResilientIpcBody.current_pid`, which is
+`_inner._proc.pid` and therefore right by construction). **The file's other reader is
+§3.5's orphan cleanup, and that is left alone and recorded** — an orphan sweep that
+cannot see the current bridge is a Phase 4 problem, and fixing staging in the middle of
+the benchmark it stages is what B4's amendment refused to do twice.
+
+### The three gates together
+
+| gate | forced | reflex took the body | settled | reflex fired | verdict |
+|---|---|---|---|---|---|
+| `recover_death` | `[Kill` @ 171 | tick 172 | 4.62 s | 1 | **PASS** |
+| `cure` | `[Set Poison 1` @ 172 | tick 173 | 11.26 s | 1 | **PASS** |
+| `reconnect` | bridge `SIGKILL` @ 170 | tick 171 | 1.28 s | 2 (1 unforced) | **PASS** |
+
+**Three paths that had never executed in 96 runs now have.** Four live runs to get three
+(D26 cost one), 0.25 live-day each, $2.14 in total.
+
+**And the sentence §8.1 wrote in advance still stands.** These are not evidence that the
+states arise on their own. Two of the three now have a little of that anyway —
+`reconnect` fired unforced in all four gate days — and `recover_death` and `cure` have
+none, because nobody died and nothing used poison in five live days and a gate cannot
+change a fixture. The `recover_death` gate additionally did **not** exercise the branch
+the reflex exists for, and its own release note is what says so.
