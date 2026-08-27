@@ -3030,3 +3030,20 @@ date-ordering confound D7 and B6 were about.
 
 **So B7's nine days are handed forward as one block, three arms together.** The day it
 cost was spent keeping a registered condition, which is what a pre-registration is for.
+
+## 8. What the next task inherits
+
+B7's nine days are the only pre-registered work left, and they run as one block on a
+calendar day after promotion (§7 above). This is the state they start from.
+
+| | value |
+|---|---|
+| **pre-registration** | `55bc8aa`, committed before the first run. Not amended since |
+| **R-B decision** (§7.5: "B7's three arms share whatever state the R-B pairs settled") | **`--memory-in-report` OFF.** R-B fell to branch (1), plumbing, and was never given a fair test; carrying an experiment change that demonstrably carries nothing into a nine-day benchmark would add a variable and no signal |
+| **promoted skills** | `library.json` — the three authored, v1, promoted 2026-08-27 |
+| **`hand` arm packaging** | **not built** — D32. Needs `waiting()` to descend into `v2/`, or `--skills` to name a generated root |
+| **baseline** | 14 days, mean **48.36** turns, threshold `0.66 x` = **31.92** (`scripts/run_b7.py` recomputes both from `runs/`) |
+| **driver** | `scripts/run_b7.py --arm {none,hand,authored} --days 3`, then `--read` to judge |
+| **live-day budget** | ≈ **6.6 of 22** used. B7 needs 9, leaving ≈ 6 spare |
+| **open question with a free experiment attached** | D25 — the bridge restarted once in each of the four gate days, at ticks 136/142/151/145, and in no other run in this repository. B7's nine days run through `run_day.py` with no forcer: **collect the tick of every restart and publish the distribution.** If they restart, the gate harness is exonerated and the environment is the cause |
+| **registered measurement carried forward** | the `authored` arm counts `outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately from the other arms (§4's structural finding) |
