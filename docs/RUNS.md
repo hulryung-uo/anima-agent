@@ -3047,3 +3047,15 @@ calendar day after promotion (§7 above). This is the state they start from.
 | **live-day budget** | ≈ **6.6 of 22** used. B7 needs 9, leaving ≈ 6 spare |
 | **open question with a free experiment attached** | D25 — the bridge restarted once in each of the four gate days, at ticks 136/142/151/145, and in no other run in this repository. B7's nine days run through `run_day.py` with no forcer: **collect the tick of every restart and publish the distribution.** If they restart, the gate harness is exonerated and the environment is the cause |
 | **registered measurement carried forward** | the `authored` arm counts `outcome_kind == "no_change"` on skill rows and on the primitives inside them, separately from the other arms (§4's structural finding) |
+
+## 9. The skill live gates (§4.2, §4.3 — stages 2 and 3)
+
+The three-stage ladder, run live on a staged warrior pocket. Stage 2 is §4.2's live gate
+(the skill's window against a `noop` control window in the same world); stage 3 is the
+vendored fitness kernel (patch 13) scoring both trajectories.
+
+**`hand` arm** — the ceiling, `HAND_SOURCES`:
+
+| skill | stage 1 | stage 2 | stage 3 | run |
+|---|---|---|---|---|
+| `gear_up` | 3/3 | **pass** — "the predicate held, nobody died, no primitive was a `body_error`, and the control …" | **pass** — fitness **2.3372** vs the do-nothing control's **0.0000** | `runs/gate-gear_up-20260827-111006` |

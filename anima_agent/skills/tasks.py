@@ -223,14 +223,36 @@ def alive_serials(snap: Any) -> set[int]:
 
 
 def _hostiles(snap: Any) -> list[Any]:
-    """Notoriety 5/6 — the two `judge.HOSTILE_NOTORIETY` calls attackable, minus the
-    grey and blue townsfolk the pocket is staged with."""
+    """Every attackable mobile that is not us, by `judge.HOSTILE_NOTORIETY` (D34).
+
+    **This read `notoriety in (5, 6) and m.hits > 0`, and both halves were wrong live.**
+    Its own docstring said it was "the two `judge.HOSTILE_NOTORIETY` calls attackable",
+    and `judge.HOSTILE_NOTORIETY` is `{3, 4, 5, 6}` (`judge.py:32`) — the same set
+    `tools/v1.ATTACKABLE_NOTORIETY`, `body/reflexes.is_hostile` and
+    `body/activities.py:1428` all use. **The staged Ettin reads 4**
+    (`staging/warrior.py:946`, measured before the first B1 day), so this returned an
+    empty list in a pocket with three pinned Ettins in it.
+
+    The `hits > 0` clause was the second half of the same mistake, and this repository
+    had already written it down: *"this bridge reports `hits=0/0` for every mobile the
+    client has not asked a status bar for — the freshly pinned Ettin included"*
+    (`staging/warrior.py:900`). anima2's spawner carried the identical clause and filled
+    the pocket every three seconds until the warrior was buried; the note explaining
+    that is four hundred lines from here.
+
+    What it cost: `_first_hostile` handed `hunt_one` `{"serial": None}` and stage 2
+    refused the call at the schema — `None is not of type 'string'` — so the hand-written
+    `hunt_one` failed its live gate having never executed a line. Stage 1 passed 3/3
+    because `MockBody` reports what the mock reports.
+    """
+    from ..anima2.constants import HOSTILE_NOTORIETY
+
     obs = _obs(snap)
     if obs is None:
         return []
     me = obs.player.serial
     return sorted((m for m in obs.mobiles
-                   if m.serial != me and m.notoriety in (5, 6) and m.hits > 0),
+                   if m.serial != me and m.notoriety in HOSTILE_NOTORIETY),
                   key=lambda m: m.serial)
 
 

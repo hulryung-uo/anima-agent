@@ -425,3 +425,51 @@ def test_the_three_tasks_serialize_to_the_task_json_section_five_one_asks_for():
         # `setup` is code too, and `task.json` points at it rather than serializing a
         # snapshot-dependent list of calls as if it were fixed data.
         assert isinstance(doc["setup"], str)
+
+
+# --- D34: one hostile predicate, not two --------------------------------------------
+
+def test_the_task_hostile_predicate_is_the_repos_hostile_predicate():
+    """`skills/tasks.py::_hostiles` read `notoriety in (5, 6)` while every other hostile
+    test in this repository reads `judge.HOSTILE_NOTORIETY` = {3, 4, 5, 6}.
+
+    The staged Ettin reads **4** (`staging/warrior.py:946`, measured before the first B1
+    day), so `_first_hostile` returned `{"serial": None}` in a pocket holding three
+    pinned Ettins, and the hand-written `hunt_one` failed its live gate at the schema
+    boundary — `None is not of type 'string'` — without executing a line.
+
+    Two sets that must agree, asserted rather than remembered.
+    """
+    from anima_agent.anima2.constants import HOSTILE_NOTORIETY
+    from anima_agent.judge import HOSTILE_NOTORIETY as JUDGE_SET
+    from anima_agent.tools.v1 import ATTACKABLE_NOTORIETY
+
+    assert set(HOSTILE_NOTORIETY) == set(JUDGE_SET) == set(ATTACKABLE_NOTORIETY)
+    assert 4 in HOSTILE_NOTORIETY, "the Ettin this fixture stages reads 4"
+
+
+def test_an_ettin_with_no_status_bar_is_still_a_hostile():
+    """The other half of D34. This bridge reports `hits=0/0` for every mobile the client
+    has not asked a status bar for, the freshly pinned Ettin included
+    (`staging/warrior.py:900`) — so an `m.hits > 0` clause hides exactly the target the
+    task is about. anima2 carried the identical clause and its spawner buried the
+    warrior.
+    """
+    import types
+
+    from anima_agent.skills import tasks as tasks_mod
+
+    def mobile(serial, notoriety, hits):
+        return types.SimpleNamespace(serial=serial, notoriety=notoriety, hits=hits,
+                                     hits_max=hits)
+
+    snap = types.SimpleNamespace(obs=types.SimpleNamespace(
+        player=types.SimpleNamespace(serial=0x1),
+        mobiles=[mobile(0x1, 1, 150),              # us
+                 mobile(0x40, 1, 100),             # the banker, innocent
+                 mobile(0x50, 4, 0),               # a pinned Ettin, no status bar
+                 mobile(0x60, 4, 62)]))            # an Ettin we have hit
+
+    foes = tasks_mod._hostiles(snap)
+    assert [hex(m.serial) for m in foes] == ["0x50", "0x60"]
+    assert tasks_mod._first_hostile(snap) == {"serial": "0x00000050"}
