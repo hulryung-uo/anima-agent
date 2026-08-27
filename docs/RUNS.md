@@ -2494,8 +2494,7 @@ authoring night → skill live gates → B7 → B2-solo.
 
 ## 1. The three reflex gates (§8.1)
 
-### `gate_death` — `recover_death` ran, on the second attempt, and the first attempt is
-### a finding of its own
+### `gate_death` — `recover_death` ran, and the attempt before it is a finding of its own
 
 **`runs/gate-death-20260827-102200`, PASS.** `[Kill` on the character at tick 171
 (`gm_commands.jsonl`, `phase: "gate"`), dead at 172, back at 183 — the world half held
@@ -2985,3 +2984,49 @@ Both are one line. Neither is changed here: they are P3-D's and P3-E's surface, 
 the end of the run that found them, and the fix belongs to whoever registers it. **What
 is promoted today is the authored set at v1**, which is what §4.4's ladder and B8 are
 about; the `hand` arm is packaged by the follow-up task that runs B7.
+
+### Pair 1, complete — and `reached_messages` on D2 is 2, which is B6's number exactly
+
+| | D1 (`--memory fresh`) | D2 (carries D1's memory) |
+|---|---|---|
+| run | `warrior_day-20260827-104938` | `warrior_day-20260827-105933` |
+| tool calls | 63 | **55** |
+| banked | 1798 | **2328** |
+| deaths | 0 | 0 |
+| `reached_messages` | 0 | **2** |
+| `carried_in_report` | 0 | **0** |
+| model `recall` calls | — | **0** |
+| class | `harness [d,o]` | `harness [o]` |
+
+**§8.5's OR passes** — fewer calls *and* more banked, `deaths == 0` on both — and banked
+lands +27.5% of B1's mean, outside the noise band. **None of that is an R-B result**, and
+the reason is in the last two rows.
+
+**R-B contributed exactly zero.** `carried_in_report: 0`. The `reached_messages: 2` is the
+opening block plus one wake — Phase 2's own two — and **2 is precisely what B6 measured**
+(`RUNS.md`, B6 §3.1). The repair moved the number not at all.
+
+**And the three budgets explain it exactly.** D2's `memory_delivered` shows three searches
+that found hits, and only two of them became messages:
+
+| carry point | budget | line length | carried |
+|---|---|---|---|
+| `topk:opening` | `OPENING_MAX_CHARS = 1200` | 3 hits | **yes** |
+| `topk:corpse` (a wake) | `WAKE_MAX_CHARS = 400` | 2 hits | **yes — one line of the two** |
+| `topk:report` (R-B) | `REPORT_MAX_CHARS = 200` | 2 hits | **no — neither line fits** |
+
+That is D31 measured on a live day rather than reproduced in a shell: the third place
+searched, found, and could not carry, while the two older places carried at budgets that
+happen to be large enough.
+
+**Verdict: §1.2 branch (1) — plumbing.** `condition_1_plumbing: false` (2 < 8),
+`branch: "plumbing"`, and both days classified `harness` by check (o). **The registered
+response is to repair and re-run, and neither day is read as a result about memory.**
+
+**Pair 2 was not run.** It would cost two live days to measure the same defect a second
+time. §1.2's branch (1) says repair and re-run; it does not say accumulate.
+
+**One thing worth carrying forward that is not about the budget.** D2 called `recall`
+**zero** times — the same finding B6 published, unchanged by a day that had 13 lessons on
+disk. R-B was the repair registered *instead of* telling the model to call `recall`. It
+has not yet been given a fair test, and when it is, this row is what it has to move.
