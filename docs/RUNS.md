@@ -3058,4 +3058,61 @@ vendored fitness kernel (patch 13) scoring both trajectories.
 
 | skill | stage 1 | stage 2 | stage 3 | run |
 |---|---|---|---|---|
-| `gear_up` | 3/3 | **pass** — "the predicate held, nobody died, no primitive was a `body_error`, and the control …" | **pass** — fitness **2.3372** vs the do-nothing control's **0.0000** | `runs/gate-gear_up-20260827-111006` |
+| `gear_up` | 3/3 | **pass** | **pass** — fitness **2.3372** vs the do-nothing control's **0.0000** | `runs/gate-gear_up-20260827-111006` |
+| `bank_all` | 3/3 | **pass** | **pass** | `runs/gate-bank_all-20260827-112232` |
+| `hunt_one` | 3/3 | **fail** — three attempts, and only the third failure is about the skill | | `runs/gate-hunt_one-20260827-{111610,113018,113802}` |
+
+### `hunt_one` failed three times and the first two were the harness
+
+**Attempt 1** (`111610`) — `args: {"serial": null}`, refused at the schema:
+`None is not of type 'string'`. **D34**: `skills/tasks.py::_hostiles` filtered
+`notoriety in (5, 6) and m.hits > 0`. Its own docstring cites
+`judge.HOSTILE_NOTORIETY`, which is `{3, 4, 5, 6}` — the set `tools/v1`,
+`body/reflexes` and `body/activities` all use — and **the staged Ettin reads 4**
+(`staging/warrior.py:946`, measured before the first B1 day). The `hits > 0` clause was
+the same mistake twice: this bridge reports `hits=0/0` for any mobile without a status
+bar, *"the freshly pinned Ettin included"* (`:900`), and that note records anima2
+shipping the identical clause and burying its warrior. So `_first_hostile` returned
+`None` in a pocket holding three pinned Ettins, and the skill never executed a line.
+Stage 1 passed 3/3 because `MockBody` reports what the mock reports.
+
+**Attempt 2** (`113018`) — the serial was real, the skill ran, and every call came back
+`interrupted: survive took the body — hp 59/150, **6 hostiles within 6**`. **D35**:
+`restock_prey` spawned `want` unconditionally before *each* window, and the control
+window is a `noop` that kills nothing, so the skill window inherited the control's three
+Ettins on top of its own three. The gate's own docstring states the rule it broke —
+*"it must present BOTH of its windows with the same pocket"*. Both the reflex and the
+skill had behaved correctly: `hunt_one` yields when a reflex takes the body, which is
+§2's protocol, and the gate wrote that down as a skill that could not do its task.
+
+**Attempt 3** (`113802`) — `prey` now reads `{"wanted": 3, "alive_before": 3,
+"offered": 0}`: both windows face the same three Ettins. And the skill still fails, for
+a reason that is **registered, real, and about the DSL rather than the model**:
+
+```
+call 0  war_mode done · attack interrupted — stuck took the body (361 ticks wedged)
+call 1  war_mode no_change · attack TIMEOUT after 63.4s — target 17/25 hp, you 95/150
+call 2  war_mode no_change · attack interrupted — survive took the body, hp 56/150
+```
+
+**One `attack` consumed the entire skill.** `SKILL_TICK_CAP = 150` is 60 seconds at the
+shard's 0.4 s pump, chosen because *"a skill that holds the body longer than that is not
+a tool, it is a day"* (§2.4). A kill does not fit in it: the timeout fired with the
+target still at 17/25 hp.
+
+**This is §12 R11 landing as written, before any of it ran**: *"`attack` alone averages
+16.8 s live … `hunt_one` = attack + loot fits inside the 150-tick cap but **the margin is
+not large**, and it is the least certain of the three."* It is also §7.3's `Failed(dsl)`
+branch — a finding about the DSL's cap, not about the model or the authoring loop.
+
+**The cap is not widened.** §12 R10 refuses exactly that — *"the DSL is not widened
+mid-benchmark"* — for the reason B4 gave when it declined to amend its table a second
+time: amending a rule after each failure until the runs pass is fitting the rule to the
+data.
+
+**What it costs B7, stated now rather than after the numbers.** R11 registered the
+contingency: without `hunt_one` the predicted saving falls from −27 tool calls to
+**−14 ≈ −29% of turns, which is inside the ±34% band and below the −34% threshold.**
+So B7's ceiling arm carries `gear_up` and `bank_all` only, and **B7 is now predicted to
+fail** — with the reason being "the biggest block could not be made into a skill", which
+`authoring.jsonl` and this gate together say, rather than "skills do not help".
