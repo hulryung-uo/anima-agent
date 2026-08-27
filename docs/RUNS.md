@@ -2790,14 +2790,15 @@ and **the promotion is reversible**.
   line between a rule and an LLM, and it is evidence that an authored skill did not
   quietly become `decide_mode` (§12 R1).
 
-**One of the review's two findings does not survive checking, and the correction goes
-here rather than in a footnote.** The review reported that `hunt_one` calls
-`loot` with `what` set to `valuables` — the exact argument B6 pair 2 D1 got wrong and
-wrote a lesson about. **The promoted `hunt_one` calls it with `all`**
-(`runs/authoring/hunt_one-20260827-104248/attempt-1.py:36`). The `valuables` call is at
-`runs/authoring/hunt_one-20260827-103640/attempt-1.py:58` — the D29 night, the attempt
-that never ran and was never promoted. The model got this right in the artifact that
-counts.
+**The review made a second finding and then withdrew it, and both halves are recorded.**
+It reported that `hunt_one` loots with `what` set to `valuables` — the exact argument B6
+pair 2 D1 got wrong and wrote a lesson about — having read
+`runs/authoring/hunt_one-20260827-103640/attempt-1.py:58`, which is the D29 night's
+attempt: the one that never ran and was never promoted. **The promoted `hunt_one` loots
+with `all`** (`runs/authoring/hunt_one-20260827-104248/attempt-1.py:36`). The reviewer
+checked the promoted source, confirmed it, and withdrew the finding. It is written down
+because a review that corrected itself is worth more in the record than a review that
+was right the first time.
 
 **The structural half of that finding does stand, and it is registered here as an
 observation before B7 runs.** `DayEvidence.load` reads `tool_calls.jsonl`, `deeds.jsonl`
@@ -2832,3 +2833,40 @@ verbs used are `use`, `target` and `gump_reply` — two of which are the PoC's. 
 claim was that B2 is "a one-line hole" rather than an impossibility, and that claim is
 now tested. What is missing is a pocket on the shard to run it in, which is a staging
 module and not a capability.
+
+## 6. B7 does not run today, and §5.3 is the reason
+
+Caught by a smoke test on the library path before nine live days were spent on it.
+
+`Library.choose` refuses a skill whose `promoted` date is on or after today
+(`skills/library.py:508`), with the sentence *"the session's tool set is fixed when it
+opens — a skill registered today is exposed tomorrow (§5.3)"*. Run against the three real
+candidates:
+
+```
+today=2026-08-27 (promotion day) -> exposed=[]                       (3 refusals)
+today=2026-08-28                 -> exposed=[bank_all, gear_up, hunt_one]  (all compile)
+```
+
+`run_day.py` has no `--today` passthrough, and the absence looks deliberate.
+
+**This is the design, not a defect, and B8 is what makes it load-bearing.** §5.3's stated
+reason is a transport constraint — a session's tool set is fixed when it opens — and B7
+opens a new session per day, so that reason alone would be satisfied by promoting at
+11:00 and running at 11:10. But **B8's definition is "the NEXT day L2 retrieves or calls
+it"**, and that is PLAN §9's first clause word for word. Promote today and expose today,
+and B8 is unmeasured by construction. Back-dating the row is falsifying the record and
+was not considered.
+
+**The decision, and it was the coordinator's**: do not add the passthrough. Adding a hole
+to a design rule in order to get a result a few hours earlier, at the price of leaving a
+pre-registered benchmark unmeasured, is the trade this project has refused since anima2.
+
+**And the `none` arm does not run today either** — which corrects this task's own first
+instinct. §7.2 registered `none` as *"run concurrently even though 14 days of history
+exist, because `tools_sha` differs"*. **Concurrency is the registered condition.** Running
+`none` today and the two skill arms tomorrow would break it and re-admit exactly the
+date-ordering confound D7 and B6 were about.
+
+**So B7's nine days are handed forward as one block, three arms together.** The day it
+cost was spent keeping a registered condition, which is what a pre-registration is for.
